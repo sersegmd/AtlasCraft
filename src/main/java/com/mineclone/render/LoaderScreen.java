@@ -13,9 +13,12 @@ import java.nio.ByteBuffer;
 
 /**
  * alpha 0.2.6 boot loading screen: a full-window RED background with the
- * author name "SersegMD" centered in WHITE (plus the game version, the
- * current phase and a small progress bar), shown while the engine bakes
- * its assets - when loading finishes the main menu takes over.
+ * author name "SersegMD" huge and dominant in WHITE, the game version under
+ * it in soft white, the current phase line and the progress bar - the whole
+ * group is centered on BOTH axes of the framebuffer (user request: "make the
+ * loader text much bigger and put everything exactly centered on screen").
+ * Shown while the engine bakes its assets - when loading finishes the main
+ * menu takes over.
  *
  * Deliberately standalone (own minimal shader + stb_easy_font text, no
  * TextureAtlas / UiRenderer dependency) so it can render BEFORE any heavy
@@ -42,9 +45,24 @@ public final class LoaderScreen {
         void main() { frag = vCol; }
         """;
 
+    // ---- Centered group layout (top -> bottom) --------------------------------
+    // The four elements form one vertical block whose center lands exactly on
+    // framebuffer center: (1) huge SersegMD, (2) version, (3) status line,
+    // (4) progress bar. Gaps are absolute px so the rhythm survives any DPI.
+    static final float SCALE_NAME    = 6.0f;  // "SersegMD" - clearly dominant
+    static final float SCALE_VERSION = 2.2f;  // "AtlasCraft alpha X.Y.Z"
+    static final float SCALE_STATUS  = 1.6f;  // current loading phase
+    static final float BAR_H         = 8f;    // progress bar height (px)
+    static final float BAR_W_FRAC    = 0.36f; // progress bar width vs framebuffer
+    static final float GAP_NAME_VER  = 18f;   // SersegMD -> version
+    static final float GAP_VER_STAT  = 22f;   // version -> status
+    static final float GAP_STAT_BAR  = 18f;   // status -> progress bar
+
     private final long window;
     private final int prog, vao, vbo, uOrtho;
     private final ByteBuffer fontBuf = MemoryUtil.memAlloc(1 << 20);
+    /** Metric-only scratch for the static layout probe (CPU side, no GL). */
+    private static ByteBuffer metricBuf;
     private int fbw = 1280, fbh = 720;
 
     public LoaderScreen(long window) {
@@ -65,9 +83,9 @@ public final class LoaderScreen {
     }
 
     /**
-     * Renders one loader frame (red fill + centered name + status line +
-     * progress bar), swaps buffers and polls events so the window stays
-     * responsive while the caller does its heavy work between calls.
+     * Renders one loader frame (red fill + the centered vertical group),
+     * swaps buffers and polls events so the window stays responsive while
+     * the caller does its heavy work between calls.
      */
     public void show(String status, float progress) {
         int[] w = new int[1], h = new int[1];
@@ -87,21 +105,52 @@ public final class LoaderScreen {
         Matrix4f m = new Matrix4f().setOrtho2D(0, fbw, fbh, 0);
         GL20.glUniformMatrix4fv(uOrtho, false, m.get(new float[16]));
 
-        drawTextCentered("SersegMD", fbw / 2f, fbh / 2f - 20, 3.4f,
+        // one shared layout for draw + QA probe: name / version / status / bar
+        String statusLine = status == null ? "" : status;
+        float[] L = groupLayout(fbw, fbh, statusLine);
+        drawTextCentered("SersegMD", fbw / 2f, L[0], SCALE_NAME,
                 1f, 1f, 1f, 1f);
         drawTextCentered("AtlasCraft " + com.mineclone.Config.VERSION,
-                fbw / 2f, fbh / 2f + 48, 1.3f, 1f, 0.82f, 0.82f, 0.9f);
-        drawTextCentered(status == null ? "" : status, fbw / 2f, fbh - 52, 1.0f,
+                fbw / 2f, L[1], SCALE_VERSION, 1f, 0.82f, 0.82f, 0.9f);
+        drawTextCentered(statusLine, fbw / 2f, L[2], SCALE_STATUS,
                 1f, 0.8f, 0.8f, 0.85f);
-        // progress bar
-        float bw = fbw * 0.42f;
+        // progress bar: white fill on a translucent track, horizontally centered
+        float bw = L[5], bx = (fbw - bw) / 2f;
         float p = Math.min(1f, Math.max(0f, progress));
-        quad((fbw - bw) / 2f, fbh - 34, bw, 5, 0, 0, 0, 0.35f);
-        quad((fbw - bw) / 2f, fbh - 34, bw * p, 5, 1f, 0.92f, 0.92f, 0.95f);
+        quad(bx, L[3], bw, BAR_H, 0, 0, 0, 0.35f);
+        quad(bx, L[3], bw * p, BAR_H, 1f, 0.95f, 0.95f, 0.95f);
 
         GL20.glUseProgram(0);
         GLFW.glfwSwapBuffers(window);
         GLFW.glfwPollEvents();
+    }
+
+    /**
+     * Vertical layout of the centered loader group for one framebuffer size.
+     * PUBLIC STATIC + pure CPU (stb_easy_font metrics only, no GL) so the
+     * headless QA suite (com.mineclone.QaAgentA) can assert the exact
+     * two-axis centering. Returns:
+     *   [0] ink-top y of "SersegMD"
+     *   [1] ink-top y of the version line
+     *   [2] ink-top y of the status line
+     *   [3] top y of the progress bar
+     *   [4] bottom y of the whole group (== top + total height)
+     *   [5] progress bar width (fbw * BAR_W_FRAC)
+     * The group's center ([0]+[4])/2 is exactly fbh/2 for any status text.
+     */
+    public static float[] groupLayout(int fbw, int fbh, String status) {
+        float hName = inkHeight("SersegMD") * SCALE_NAME;
+        float hVer = inkHeight("AtlasCraft " + com.mineclone.Config.VERSION) * SCALE_VERSION;
+        float hStatus = inkHeight(status == null ? "" : status) * SCALE_STATUS;
+        float bw = fbw * BAR_W_FRAC;
+        float total = hName + GAP_NAME_VER + hVer + GAP_VER_STAT
+                + hStatus + GAP_STAT_BAR + BAR_H;
+        float top = (fbh - total) / 2f;   // center the block on BOTH axes
+        float y = top;
+        float nameY = y;   y += hName + GAP_NAME_VER;
+        float verY = y;    y += hVer + GAP_VER_STAT;
+        float statusY = y; y += hStatus + GAP_STAT_BAR;
+        return new float[] {nameY, verY, statusY, y, top + total, bw};
     }
 
     /** One colored quad (two triangles) through the loader VAO. */
@@ -122,22 +171,28 @@ public final class LoaderScreen {
         GL30.glBindVertexArray(0);
     }
 
-    /** stb_easy_font text centered horizontally at (cx, y), scaled. */
+    /** stb_easy_font text centered horizontally at (cx, inkTopY), scaled.
+     *  The quads are emitted so the INK (not the baseline) starts exactly at
+     *  y - that is the contract groupLayout() positions elements with. */
     private void drawTextCentered(String s, float cx, float y, float scale,
                                   float r, float g, float b, float a) {
         fontBuf.clear();
         int quads = STBEasyFont.stb_easy_font_print(0, 0, s, null, fontBuf);
         fontBuf.position(0);
+        if (quads <= 0) return;
         // measure, then emit two triangles per quad (layout: 4 vertices of
         // x,y,z,color per quad, exactly like UiRenderer's fallback path)
         float minX = Float.MAX_VALUE, maxX = -Float.MAX_VALUE;
+        float minY = Float.MAX_VALUE, maxY = -Float.MAX_VALUE;
         for (int i = 0; i < quads * 4; i++) {
             float gx = fontBuf.getFloat();
-            fontBuf.getFloat();                  // y
+            float gy = fontBuf.getFloat();
             fontBuf.getFloat();                  // z
             fontBuf.getFloat();                  // packed color
             minX = Math.min(minX, gx);
             maxX = Math.max(maxX, gx);
+            minY = Math.min(minY, gy);
+            maxY = Math.max(maxY, gy);
         }
         float w = (maxX - minX) * scale;
         fontBuf.position(0);
@@ -147,7 +202,7 @@ public final class LoaderScreen {
             float[] p = new float[8];
             for (int i = 0; i < 4; i++) {
                 p[i * 2] = (fontBuf.getFloat() - minX) * scale + cx - w / 2f;
-                p[i * 2 + 1] = fontBuf.getFloat() * scale + y;
+                p[i * 2 + 1] = (fontBuf.getFloat() - minY) * scale + y;
                 fontBuf.getFloat();              // z
                 fontBuf.getFloat();              // packed color
             }
@@ -166,6 +221,25 @@ public final class LoaderScreen {
         }
         GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, 0);
         GL30.glBindVertexArray(0);
+    }
+
+    /** Ink height of s at scale 1 (stb_easy_font quad y extent, CPU-only). */
+    private static float inkHeight(String s) {
+        if (metricBuf == null) metricBuf = MemoryUtil.memAlloc(1 << 17);
+        metricBuf.clear();
+        int quads = STBEasyFont.stb_easy_font_print(0, 0, s, null, metricBuf);
+        if (quads <= 0) return 0f;
+        metricBuf.position(0);
+        float minY = Float.MAX_VALUE, maxY = -Float.MAX_VALUE;
+        for (int i = 0; i < quads * 4; i++) {
+            metricBuf.getFloat();                // x
+            float gy = metricBuf.getFloat();     // y
+            metricBuf.getFloat();                // z
+            metricBuf.getFloat();                // packed color
+            minY = Math.min(minY, gy);
+            maxY = Math.max(maxY, gy);
+        }
+        return maxY - minY;
     }
 
     public void close() {

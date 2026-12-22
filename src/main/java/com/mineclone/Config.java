@@ -10,7 +10,7 @@ public final class Config {
     // ---- Window -------------------------------------------------------------
     public static final String TITLE      = "AtlasCraft";
     /** Game version, shown by diagnostics and the window/title screen. */
-    public static final String VERSION    = "alpha 0.2.6";
+    public static final String VERSION    = "alpha 0.2.7";
     public static final int    WIN_W      = 1280;
     public static final int    WIN_H      = 720;
 

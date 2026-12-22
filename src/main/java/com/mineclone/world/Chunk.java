@@ -384,6 +384,8 @@ public final class Chunk {
         Verts op = new Verts();
         Verts tr = new Verts();
 
+        diagFluidStepWalls = 0;             // QA census: fresh per build
+        diagWaterTopPlanes.clear();
         greedyPass(op, tr);
 
         this.opaqueVerts = op.trim();
@@ -461,10 +463,22 @@ public final class Chunk {
                         boolean nOpq = N.opaque && !insetBoxVisual(nb);
 
                         boolean draw;
-                        if (Block.isFluid(id))      draw = !nOpq && !Block.sameFluid(id, nb);
-                        // glass + the W1 translucent cubes (honey/slime) hide
-                        // same-id internal faces like water does
-                        else if (id == Block.GLASS
+                        if (Block.isFluid(id)) {
+                            // Fluid visibility rule (USER "one body of water"):
+                            //  - no faces between two cells of the SAME fluid
+                            //    at the SAME surface height - the body reads
+                            //    as one continuous volume with no interior
+                            //    seams (a step wall is the only exception, below);
+                            //  - sides between different surface heights draw
+                            //    the HIGHER cell's wall, so a source next to a
+                            //    lower flowing cell shows a proper step instead
+                            //    of a see-through gap into the body interior.
+                            draw = !nOpq && (!Block.sameFluid(id, nb)
+                                    || (f >= 2 && fluidSurfaceH(id,
+                                            blockAt(lx, y + 1, lz)) > fluidSurfaceH(nb,
+                                            blockAt(nx, y + 1, nz))));
+                            if (draw && Block.sameFluid(id, nb)) diagFluidStepWalls++;
+                        } else if (id == Block.GLASS
                                 || id == Block.HONEY_BLOCK
                                 || id == Block.SLIME_BLOCK)
                                                     draw = !nOpq && nb != id;
@@ -483,6 +497,17 @@ public final class Chunk {
                         // Shaders-lite wave class (see waveFor): part of the
                         // merge key so merged quads share it like light/AO.
                         int wave = (int) waveFor(id, lowerTop, f, lx, y, lz);
+
+                        // USER "one continuous surface": exposed WATER tops are
+                        // emitted PER BLOCK (emitFluidTop in the special pass),
+                        // never greedy-merged. The fancy-graphics water bob
+                        // displaces wave-2 vertices by a per-position phase;
+                        // merged quads of different sizes only meet at a few
+                        // shared corners, so their edges tear apart and the
+                        // surface reads broken. Per-block quads share every
+                        // corner with their neighbours, so the bobbing surface
+                        // stays watertight (C0) everywhere.
+                        if (f == 0 && wave == 2) continue;
 
                         // corner light tuples indexed by mask corner (mu*2+mv)
                         int au = FACE_TANGENTS[f][0], av = FACE_TANGENTS[f][1];
@@ -548,6 +573,13 @@ public final class Chunk {
                     int id = blocks[base + lz * SIZE + lx] & 0xFFFF;
                     if (id == Block.AIR) continue;
                     Block self = Block.by(id);
+                    // Exposed water surface: per-block top quad (the greedy
+                    // pass skips wave-2 tops - see the comment there).
+                    if (Block.isWater(id)
+                            && blockAt(lx, y + 1, lz) == Block.AIR) {
+                        emitFluidTop(tr, lx, y, lz, id);
+                        continue;
+                    }
                     // 26.2 mesher-only shapes (visual only; collision and
                     // drops stay as registered). Checked BEFORE the shape
                     // dispatch: the brewing stand registers as a cross and
@@ -689,6 +721,61 @@ public final class Chunk {
                     q[9], q[10], q[11]);
         }
     }
+
+    /** Rendered surface height of a fluid cell: a cell with the same fluid
+     *  above continues the column at full height, otherwise the level's
+     *  fluidHeight applies (sources sit just under the block top). */
+    private static float fluidSurfaceH(int id, int aboveId) {
+        if (Block.sameFluid(id, aboveId)) return 1f;
+        return Block.fluidHeight(id);
+    }
+
+    /**
+     * One exposed WATER surface cell as its own quad (wave class 2). The
+     * fancy-graphics vertex bob moves wave-2 vertices by a per-position
+     * phase: per-block quads share their corner vertices with the adjacent
+     * cells' quads, so equal displacements on both sides keep the surface
+     * watertight. Greedy-merged tops (different sizes, few shared corners)
+     * would tear - that is why the greedy pass skips wave-2 tops and this
+     * pass emits them one by one with the exact same vertex math (1x1 quad,
+     * lowered top edge, block-unit UVs for the fract() tiling).
+     */
+    private void emitFluidTop(Verts tr, int lx, int y, int lz, int id) {
+        Block self = Block.by(id);
+        int tile = self.texTop;
+        if (tile < 0) return;
+        float[] uvr = atlasUV(tile);
+        // sources sit slightly below the block top (spec section 5)
+        float lower = 1f - Block.fluidHeight(id);
+        for (int c = 0; c < 4; c++) {
+            float[] ca = FACE_CORNERS[0][c];
+            cornerLightInt(lx, y, lz, 0, c, clTmp);
+            float[] q = quadScratch[c];
+            q[0] = lx + ca[0];
+            q[1] = y + ca[1] - lower;
+            q[2] = lz + ca[2];
+            q[3] = ca[0];          // u = x in block units (f 0: u=x, v=z)
+            q[4] = ca[2];          // v = z
+            q[5] = uvr[0]; q[6] = uvr[1];
+            q[7] = uvr[2]; q[8] = uvr[3];
+            q[9] = cornerSkyF(0, clTmp);
+            q[10] = cornerBlkF(0, clTmp);
+            q[11] = 2f;            // wave class: exposed water top
+        }
+        sinkTri(tr, quadScratch, 0, 1, 2);
+        sinkTri(tr, quadScratch, 0, 2, 3);
+        // QA census (QaAgentC): the plane height of every SOURCE water top;
+        // a uniform pool must produce exactly one distinct value.
+        if (id == Block.WATER) diagWaterTopPlanes.add(y + 1f - lower);
+    }
+
+    // ---- QA fluid-mesh census (QaAgentC; written by buildGeometry only) -----
+    /** Side quads emitted between two cells of the SAME fluid family (the
+     *  height-step walls). A pool of equal-level sources must mesh to 0. */
+    public int diagFluidStepWalls;
+    /** Distinct top-surface plane heights of SOURCE water cells with air
+     *  above (see emitFluidTop). One uniform level -> exactly one entry. */
+    public final java.util.Set<Float> diagWaterTopPlanes = new java.util.HashSet<>();
 
     /** Per-side atlas tile: face 2 = +X east, 3 = -X west, 4 = +Z south,
      *  5 = -Z north. Falls back to texSide when the specific face tile is

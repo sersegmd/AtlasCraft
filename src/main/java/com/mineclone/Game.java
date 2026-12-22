@@ -201,6 +201,10 @@ public final class Game {
     private double netStateTimer = 0;
     private double netPosTimer = 0;
     private String playerName = "Host";
+    /** Seed this JVM launched with (--seed or random). The panorama now owns
+     *  the World object while at the title (PANO_SEED), so "Host New World"
+     *  must remember the startup seed instead of reading world.seed(). */
+    private final long startupSeed;
 
     private static final class GhostEntry {
         final RemotePlayer rp;
@@ -384,8 +388,31 @@ public final class Game {
     private int optionsPage = 0;          // 0 = video/controls, 1 = sound
 
     // ---- Title panorama / splash -------------------------------------------
+    /**
+     * Fixed seed of the title-menu panorama world. The scene is generated
+     * AT MOST ONCE per JVM launch and deterministically re-instanced on
+     * quit-to-title (same seed -> the streaming rebuilds the identical,
+     * already-scanned view without a fresh random generation), so the main
+     * menu never burns a new world gen and never grows past its fixed
+     * radius. The integrator may tweak this single constant if the
+     * screenshot check wants a prettier backdrop (villages / big lakes /
+     * mountains show up on some seeds).
+     */
+    static final long PANO_SEED = 8675309L;
+    /** Panorama stream/render distance cap: fog hides the edge, the menu
+     *  never needs the user's full render distance (lightness request). */
+    private static final int PANO_MAX_RD = 8;
+    /** Neighbor probes for the scenic-viewpoint scan (dx, dz offsets). */
+    private static final int[][] PANO_PROBES = {
+            {24, 0}, {-24, 0}, {0, 24}, {0, -24},
+            {17, 17}, {-17, 17}, {17, -17}, {-17, -17}};
     private float panoYaw = 0f;           // radians, rotates slowly
     private boolean panoReady = false;
+    /** True once the PANO_SEED world has been instanced this JVM (chunk
+     *  byte-array caching was evaluated and rejected: ~180 KB per chunk
+     *  x ~200 chunks = ~36 MB - the deterministic same-seed reset is
+     *  cheaper in memory and just as fast, so this flag is enough). */
+    private boolean panoLoaded = false;
     private double panoEyeY = 80;
     private final double[] panoCenter = {0.5, 80, 0.5};
     private String splash = "";
@@ -450,6 +477,7 @@ public final class Game {
     public Game(long window, Input input, long seed, int renderDist, String playerName) {
         this.window = window;
         this.input = input;
+        this.startupSeed = seed;
         if (renderDist != Config.RENDER_DIST) {
             Options.get().setRenderDistance(renderDist); // --rd override
         }
@@ -476,6 +504,27 @@ public final class Game {
      */
     private int effRd() {
         return Math.min(rd(), Options.heapCapRd());
+    }
+
+    /**
+     * Render distance used while a menu screen shows the panorama: capped
+     * to {@link #PANO_MAX_RD} for the fixed panorama world (fog hides the
+     * edge and the menu stays light); a live world backdrop keeps the
+     * user's effective value. Never larger than effRd().
+     */
+    private int panoRd() {
+        return worldActive ? effRd() : Math.min(effRd(), PANO_MAX_RD);
+    }
+
+    /**
+     * Render distance driving the fog computation: menu modes follow the
+     * capped panorama distance so the fog ends exactly where chunk
+     * streaming stops (no missing-terrain holes at the horizon).
+     */
+    private int fogRd() {
+        boolean menu = mode == Mode.TITLE || mode == Mode.WORLDS || mode == Mode.CREATE
+                || mode == Mode.MULTIPLAYER || mode == Mode.OPTIONS || mode == Mode.KEYS;
+        return menu ? panoRd() : effRd();
     }
 
     private void giveStarterKit() {
@@ -1288,6 +1337,8 @@ public final class Game {
             mobs.add(mob);
         }
         target = null;
+        // music flow (integrator contract): a loaded save is a live world
+        onEnterWorld();
     }
 
     private static int unpackX(long k) { return (int) (k >> 38) & 0x3FFFFFF; }
@@ -1504,6 +1555,10 @@ public final class Game {
         worldActive = true;
         this.mode = Mode.PLAY;
         setMouseCaptured(true);
+        // music flow (integrator contract): a freshly created world is a
+        // live world (kept beside the direct mode write so behavior is
+        // exactly as before otherwise)
+        onEnterWorld();
         // the world must appear in the Worlds list immediately, even before
         // the first autosave (the regular save rewrites all keys with live
         // values later)
@@ -2150,12 +2205,53 @@ public final class Game {
         input.rebaseLook();
         if (m == Mode.WORLDS) refreshWorldList();   // always show fresh saves
         if (m == Mode.CREATE) createTab = 0;        // Create opens on the Game tab
+        // music flow (integrator contract): every transition TO the title
+        // screen switches to the menu soundtrack
+        if (m == Mode.TITLE) onEnterTitle();
+    }
+
+    // ---- Music flow hooks (wired to the audio agent's SoundManager) ----------
+    // Contract: Game.java calls SoundManager.shared().musicMenu() at every
+    // transition to the title screen and SoundManager.shared().musicWorld()
+    // at every transition into a live world (startNewWorld + every load
+    // path). The audio module may land AFTER this file in integration, so
+    // the lookup is a cached, failure-tolerant reflection bridge: once
+    // SoundManager.shared()/musicMenu()/musicWorld() exist they are invoked;
+    // until then (or when audio is disabled) the hook is a silent no-op.
+    // The integrator may inline direct calls at will.
+
+    /** Entering the title menu (startup, quit-to-title, ESC from sub-screens). */
+    private void onEnterTitle() {
+        musicHook("musicMenu");
+    }
+
+    /** Entering a live world (create / load save / client join). */
+    private void onEnterWorld() {
+        musicHook("musicWorld");
+    }
+
+    /** Resolves SoundManager.shared() and calls the requested music method;
+     *  never throws (missing API = silent no-op until integration lands). */
+    private void musicHook(String method) {
+        try {
+            Class<?> sm = com.mineclone.audio.SoundManager.class;
+            Object shared = sm.getMethod("shared").invoke(null);
+            sm.getMethod(method).invoke(shared);
+        } catch (Throwable ignored) {
+            // audio agent's API not landed yet / audio disabled: stay silent
+        }
     }
 
     /** Shared menu click resolution against the rects registered last frame. */
     private int menuClick() {
         if (System.nanoTime() < menuLockUntilNanos) return 0;
         double[] m = mouseGui();
+        // fixed-layout screens (title / pause / options / keys / dead) hit
+        // test their SINGLE shared layout - draw and dispatch can never
+        // diverge; dynamic screens (world rows, create, panels) keep using
+        // the rects the draw pass registered
+        List<ButtonDef> defs = currentMenuLayout();
+        if (defs != null) return hitButton(defs, m[0], m[1]);
         for (MenuHit h : menuHits) {
             if (h.contains(m[0], m[1])) return h.id;
         }
@@ -2474,7 +2570,9 @@ public final class Game {
 
     private void hostFromMenu() {
         if (!worldActive) {
-            startNewWorld(world.seed()); // fresh world with the startup seed
+            // the startup seed (NOT world.seed(): while at the title the
+            // World object holds the fixed panorama seed)
+            startNewWorld(startupSeed);
         }
         gotoMode(Mode.PLAY);
         setMouseCaptured(true);
@@ -2584,9 +2682,12 @@ public final class Game {
     }
 
     private void exitOptions() {
-        mode = optionsReturn.equals("pause") ? Mode.PAUSE : Mode.TITLE;
+        // MUST go through gotoMode (not a bare `mode =` write): the central
+        // switch clears stale menu rects and locks clicks for 250 ms, which
+        // is what stops a click leaking from the Options screen into the
+        // pause menu buttons underneath (the quit-fired-LAN bug family)
+        gotoMode(optionsReturn.equals("pause") ? Mode.PAUSE : Mode.TITLE);
         optionsPage = 0;
-        input.rebaseLook();   // direct mode change: keep look input baselined
     }
 
     // ---- Key bindings screen (rebind by clicking then pressing a key) ---------
@@ -2612,8 +2713,7 @@ public final class Game {
         if (input.consumePressed(GLFW.GLFW_KEY_ESCAPE)) {
             Options.get().save();
             optionsPage = 0;
-            mode = optionsReturn.equals("pause") ? Mode.PAUSE : Mode.TITLE;
-            input.rebaseLook();   // direct mode change: keep look input baselined
+            gotoMode(optionsReturn.equals("pause") ? Mode.PAUSE : Mode.TITLE);
             return;
         }
         if (input.consumeMouseLeftPress()) {
@@ -2626,8 +2726,7 @@ public final class Game {
             } else if (id == actionsForBindings().length + 2) {
                 Options.get().save();
                 optionsPage = 0;
-                mode = optionsReturn.equals("pause") ? Mode.PAUSE : Mode.TITLE;
-                input.rebaseLook();   // direct mode change: keep look input baselined
+                gotoMode(optionsReturn.equals("pause") ? Mode.PAUSE : Mode.TITLE);
             }
             if (id > 0) uiClick();
         }
@@ -5112,6 +5211,8 @@ public final class Game {
             worldActive = true;
             gotoMode(Mode.PLAY);
             setMouseCaptured(true);
+            // music flow (integrator contract): joining a host is a live world
+            onEnterWorld();
             addChat(null, "Connected! Your id is " + id);
             toast("Connected to server");
         }
@@ -5226,13 +5327,18 @@ public final class Game {
         boolean menuMode = mode == Mode.TITLE || mode == Mode.WORLDS || mode == Mode.CREATE
                 || mode == Mode.MULTIPLAYER || mode == Mode.OPTIONS || mode == Mode.KEYS;
         if (menuMode && server == null && client == null) {
-            // Title-menu panorama: the real world renders behind the menu
-            // with a slowly rotating camera, exactly like the classic
-            // main menu. Chunks stream in around the panorama viewpoint.
-            if (!panoReady) setupPanorama();
+            // Title-menu panorama: the READY-MADE fixed-seed scene renders
+            // behind the menu with a slowly rotating camera, exactly like
+            // the classic main menu. The world is instanced at most once
+            // per JVM (setupPanorama) and streams a capped radius - it
+            // never regenerates on every visit and never grows unbounded.
+            if (!panoReady
+                    || (!worldActive && (!panoLoaded || world.seed() != PANO_SEED))) {
+                setupPanorama();
+            }
             panoYaw += dt * 0.05f;   // ~3 deg/s: one lap in ~2 minutes
             if (worldRenderer != null) {
-                streamChunks(panoCenter[0], panoCenter[2]);
+                streamChunks(panoCenter[0], panoCenter[2], panoRd());
             }
             return;
         }
@@ -5762,42 +5868,128 @@ public final class Game {
         return Math.min(1f, water / 10f);
     }
 
-    /** One-time panorama viewpoint setup (title-menu background). */
+    /**
+     * One-time panorama viewpoint setup (title-menu background). The
+     * panorama is a READY-MADE pre-generated scene: a dedicated fixed seed
+     * ({@link #PANO_SEED}) instanced at most once per JVM launch, so the
+     * menu never triggers a fresh world generation and stays light (user
+     * request). When a live world exists (auto-loaded save / QA --ui title)
+     * it is reused as the backdrop with zero extra generation.
+     */
     private void setupPanorama() {
         panoReady = true;
-        double[] c;
         if (worldActive) {
-            c = spawnPoint;
-        } else {
-            c = world.findSpawn();
-            spawnPoint[0] = c[0];
-            spawnPoint[1] = c[1];
-            spawnPoint[2] = c[2];
+            // live world backdrop: orbit its spawn - the chunks are already
+            // in memory, nothing to generate
+            panoCenter[0] = spawnPoint[0];
+            panoCenter[1] = spawnPoint[1];
+            panoCenter[2] = spawnPoint[2];
+            panoEyeY = spawnPoint[1] + 2.5;
+            return;
         }
-        panoCenter[0] = c[0];
-        panoCenter[1] = c[1];
-        panoCenter[2] = c[2];
-        panoEyeY = c[1] + 2.5;
+        // Fixed panorama scene: instance it once per JVM; a later quit-to-
+        // title re-instances it with the SAME seed (deterministic - the
+        // budgeted streaming below rebuilds the identical view, so the
+        // return trip stays light instead of generating a new world).
+        if (!panoLoaded || world.seed() != PANO_SEED) {
+            world.setWorldType(WorldGen.TYPE_DEFAULT);  // a flat game world must not flatten the panorama
+            world.networked = false;                    // a client session leaves the flag set
+            world.reset(PANO_SEED, null);               // clears chunks + edits, cheap
+            panoLoaded = true;
+            pickPanoramaViewpoint();
+            // the menu backdrop is always morning-bright (vanilla look) and
+            // the next startNewWorld()/load overwrites it anyway
+            dayTime = Config.DAY_START * Config.DAY_LENGTH;
+        }
+    }
+
+    /** Points the panorama camera at a scenic spot (called after the
+     *  panorama world was (re)instanced - the generator is fresh). */
+    private void pickPanoramaViewpoint() {
+        WorldGen g = world.gen();
+        int[] c = g == null ? null : pickPanoramaColumn(g);
+        int x, ground, z;
+        if (c != null) {
+            x = c[0]; ground = c[1]; z = c[2];
+        } else {
+            // no scenic candidate found (extremely unlikely): fall back to
+            // the highest column near the origin so the camera still lands
+            // above water
+            x = 0; z = 0;
+            ground = Math.max(g != null ? g.heightAt(0, 0) : Config.SEA_LEVEL,
+                    Config.SEA_LEVEL + 1);
+        }
+        panoCenter[0] = x + 0.5;
+        panoCenter[1] = ground + 1;
+        panoCenter[2] = z + 0.5;
+        panoEyeY = ground + 7.0;   // raised vantage: trees, water and hills in frame
+    }
+
+    /**
+     * Pure scan for a scenic panorama column (no chunk generation - only
+     * the generator's cached height field, so it costs microseconds per
+     * probe): dry land above sea level, water in sight (lake/coast) and
+     * rolling hills around. The seed choice + the raised camera do the
+     * beauty work; trees/water/villages come from the generator itself.
+     * Package-private static so the QA suite can verify determinism.
+     * Returns {x, groundHeight, z} or null when nothing qualifies.
+     */
+    static int[] pickPanoramaColumn(WorldGen g) {
+        int bestX = 0, bestZ = 0, bestH = 0;
+        double bestScore = Double.NEGATIVE_INFINITY;
+        for (int i = 0; i < 500; i++) {
+            // deterministic pseudo-random walk over a ~+/-320 block band
+            int x = (int) ((i * 173L + 11) % 641) - 320;
+            int z = (int) ((i * 289L + 7) % 641) - 320;
+            int h = g.heightAt(x, z);
+            if (h <= Config.SEA_LEVEL + 1 || h > Config.SEA_LEVEL + 40) continue;  // dry, sane land
+            if (g.isEntranceColumn(x, z)) continue;   // never float over a cave mouth
+            int water = 0, hi = h, lo = h;
+            for (int[] d : PANO_PROBES) {
+                int nh = g.heightAt(x + d[0], z + d[1]);
+                if (nh < Config.SEA_LEVEL) water++;
+                hi = Math.max(hi, nh);
+                lo = Math.min(lo, nh);
+            }
+            // score: visible water (lake/coast) + height variation (hills)
+            double score = water * 3.0 + (hi - lo);
+            if (score > bestScore) {
+                bestScore = score;
+                bestX = x; bestZ = z; bestH = h;
+            }
+        }
+        if (bestScore == Double.NEGATIVE_INFINITY) return null;
+        return new int[] {bestX, bestH, bestZ};
     }
 
     /** Streams chunks around a world-space center (panorama or gameplay). */
     private void streamChunks(double cx, double cz) {
+        streamChunks(cx, cz, effRd());
+    }
+
+    /**
+     * Streams chunks around a world-space center with an explicit render
+     * distance: the panorama passes the capped {@link #panoRd()} so the
+     * menu world never grows beyond its fixed radius (no infinite loading)
+     * no matter how far the user's render-distance slider goes.
+     */
+    private void streamChunks(double cx, double cz, int rdChunks) {
         int pcx = Math.floorDiv((int) Math.floor(cx), Chunk.SIZE);
         int pcz = Math.floorDiv((int) Math.floor(cz), Chunk.SIZE);
         if (client == null) {
-            world.submitMissing(pcx, pcz, effRd() + Config.GEN_MARGIN,
+            world.submitMissing(pcx, pcz, rdChunks + Config.GEN_MARGIN,
                     Config.GEN_BUDGET_PER_FRAME);
         }
-        world.applyCompleted(pcx, pcz, effRd() + Config.GEN_MARGIN + 1,
+        world.applyCompleted(pcx, pcz, rdChunks + Config.GEN_MARGIN + 1,
                 Config.GEN_BUDGET_PER_FRAME);
         // Relighting and re-meshing run on the worker pool now (a 356-high
         // flood fill or greedy remesh costs several ms - doing them on the
         // render thread was the stutter during chunk streaming). The main
         // thread only submits jobs and uploads finished meshes to the GPU.
-        world.submitLighting(pcx, pcz, effRd() + 2, Config.LIGHT_BUDGET_PER_FRAME);
-        world.submitRemesh(pcx, pcz, effRd(), Config.MESH_BUDGET_PER_FRAME);
+        world.submitLighting(pcx, pcz, rdChunks + 2, Config.LIGHT_BUDGET_PER_FRAME);
+        world.submitRemesh(pcx, pcz, rdChunks, Config.MESH_BUDGET_PER_FRAME);
         world.applyMeshed(Config.MESH_BUDGET_PER_FRAME);
-        for (Chunk c : world.unloadFar(pcx, pcz, effRd() + 3)) {
+        for (Chunk c : world.unloadFar(pcx, pcz, rdChunks + 3)) {
             worldRenderer.deleteMesh(World.key(c.cx, c.cz));
             // A8: tell the server we dropped this chunk - when we come back,
             // it must send a fresh copy (the old "sentChunks" memory made us
@@ -6699,7 +6891,7 @@ public final class Game {
         worldRenderer.bindAtlasTexture(atlas.textureId());
         worldRenderer.render(world, frustum, pv,
                 panoCenter[0], panoEyeY, panoCenter[2],
-                skyBright, fogR, fogG, fogB, fogStart, fogEnd, effRd());
+                skyBright, fogR, fogG, fogB, fogStart, fogEnd, panoRd());
     }
 
     private void renderEntities(Matrix4f pvMatrix, double camX, double camY, double camZ) {
@@ -7271,7 +7463,7 @@ public final class Game {
         fogR = lerp(horR * 0.96f, fogWetR, Math.min(1f, wet));
         fogG = lerp(horG * 0.96f, fogWetG, Math.min(1f, wet));
         fogB = lerp(horB * 0.96f, fogWetB, Math.min(1f, wet));
-        fogEnd = Math.max(40f, (effRd() - 0.6f) * Chunk.SIZE);
+        fogEnd = Math.max(40f, (fogRd() - 0.6f) * Chunk.SIZE);
         fogStart = fogEnd * lerp(0.55f, 0.30f, Math.min(1f, wet));
     }
 
@@ -7563,9 +7755,7 @@ public final class Game {
                 ui.flush();
                 menuHits.clear();
                 nextMenuId = 1;
-                float bw = 200, bh = 20;
-                menuButton(ui, (w - bw) / 2f, h / 2f + 4, bw, bh, "Respawn", true); // 1
-                menuButton(ui, (w - bw) / 2f, h / 2f + 30, bw, bh, "Title Screen", true); // 2
+                for (ButtonDef b : layoutDeadMenu(w, h)) drawDef(b);
                 ui.textCentered(h / 2f + 58, "Press R to respawn", 1.0f, 0.85f, 0.85f, 0.85f, 0.8f);
                 ui.flush();
                 return;
@@ -7783,22 +7973,15 @@ public final class Game {
             ui.flush();
             menuHits.clear();
             nextMenuId = 1;
-            float bw = 200, bh = 20, gap = 4;
-            // vanilla GameScreen layout: rows start at height/4 + 48,
-            // title one row above the first button
-            float by = h / 4f + 48;
-            ui.textCenteredShadowed(by - 16, "Game Menu", 1.0f, 1, 1, 1, 1);
-            float bx = (w - bw) / 2f;
-            menuButton(ui, bx, by, bw, bh, "Back to Game", true);              // 1
-            menuButton(ui, bx, by + (bh + gap), 98, bh, "Advancements", true, 5);
-            menuButton(ui, bx + 102, by + (bh + gap), 98, bh, "Statistics", true, 6);
-            menuButton(ui, bx, by + 2 * (bh + gap), 98, bh, "Give Feedback", true, 7);
-            menuButton(ui, bx + 102, by + 2 * (bh + gap), 98, bh, "Report Bugs", true, 8);
-            menuButton(ui, bx, by + 3 * (bh + gap), 98, bh, "Options...", true);  // 2
-            menuButton(ui, bx + 102, by + 3 * (bh + gap), 98, bh, "Open to LAN",
-                    client == null && server == null, 3);                       // LAN when single player
-            menuButton(ui, bx, by + 4 * (bh + gap), bw, bh,
-                    "Save and Quit to Title", true);                            // 4
+            // ONE shared layout (explicit ids) drives draw AND dispatch:
+            // the old sequential-id fallback issued a second id 3 here that
+            // collided with "Open to LAN", so clicking "Save and Quit to
+            // Title" fired LAN instead of quitting
+            List<ButtonDef> defs = layoutPauseMenu(w, h,
+                    client == null && server == null);
+            // vanilla GameScreen layout: title one row above the first button
+            ui.textCenteredShadowed(defs.get(0).y() - 16, "Game Menu", 1.0f, 1, 1, 1, 1);
+            for (ButtonDef b : defs) drawDef(b);
             ui.flush();
             // R3-D: waypoint list (over the dimmed pause menu)
             HudOverlay.render(this, ui, w, h);
@@ -9975,6 +10158,277 @@ public final class Game {
         McUi.textField(ui, x, y, w, h, content, hint, focused, cursor);
     }
 
+    // ---- Shared menu layouts (ONE list drives draw AND dispatch) --------------
+    // Every fixed-geometry screen builds its controls through exactly one
+    // layout function; the draw pass iterates it and menuClick() hit tests
+    // the very same list. The old duplicated per-screen math drifted apart -
+    // the pause screen's sequential id assignment collided with the explicit
+    // "Open to LAN" id 3, so "Save and Quit to Title" registered as id 3 too
+    // and clicking Quit fired LAN. Explicit ids in a single layout make that
+    // class of bug impossible; the QA suite (com.mineclone.QaAgentA) asserts
+    // id uniqueness + non-overlap for every layout at many GUI sizes.
+
+    /**
+     * One laid-out menu control: a button (or a slider when {@code slider}
+     * is true). Package-private record, pure data, shared by the draw pass
+     * and the click hit-test.
+     */
+    record ButtonDef(int id, float x, float y, float w, float h,
+                     String label, boolean enabled, boolean slider) {
+        ButtonDef(int id, float x, float y, float w, float h, String label, boolean enabled) {
+            this(id, x, y, w, h, label, enabled, false);
+        }
+    }
+
+    /** Draws one control from the shared layout (same list the dispatch
+     *  hit tests - draw and dispatch can never drift apart). */
+    private void drawDef(ButtonDef d) {
+        menuButton(ui, d.x(), d.y(), d.w(), d.h(), d.label(), d.enabled(), d.id());
+    }
+
+    /** Hit test over a shared layout (menuClick + the QA suite). Sliders are
+     *  not click targets (they drag via sliderRects) and disabled buttons
+     *  are dead - exactly the rects the draw pass renders as active. */
+    static int hitButton(List<ButtonDef> defs, double mx, double my) {
+        for (ButtonDef b : defs) {
+            if (b.slider() || !b.enabled()) continue;
+            if (mx >= b.x() && mx < b.x() + b.w() && my >= b.y() && my < b.y() + b.h()) {
+                return b.id();
+            }
+        }
+        return 0;
+    }
+
+    /**
+     * The single shared layout for the current fixed-geometry screen, or
+     * null for dynamic screens (world rows, create fields, list panels)
+     * which keep using the rects their draw pass registered (menuHits).
+     */
+    private List<ButtonDef> currentMenuLayout() {
+        float w = ui != null ? ui.guiW() : lastGuiW;
+        float h = ui != null ? ui.guiH() : lastGuiH;
+        return switch (mode) {
+            case TITLE -> layoutTitleMenu(w, h);
+            case PAUSE -> layoutPauseMenu(w, h, client == null && server == null);
+            case OPTIONS -> layoutOptionsPage(optionsPage, w, h, Options.get(),
+                    gameModeBtnLabel(), gameModeBtnEnabled());
+            case KEYS -> layoutKeysScreen(w, h, Options.get(), rebindingAction);
+            case DEAD -> layoutDeadMenu(w, h);
+            default -> null;
+        };
+    }
+
+    /** Video-page "Game Mode" button (instant Survival <-> Creative toggle,
+     *  only meaningful while a game is open via the pause menu). */
+    private boolean gameModeBtnEnabled() {
+        return worldActive && "pause".equals(optionsReturn);
+    }
+
+    private String gameModeBtnLabel() {
+        return gameModeBtnEnabled() ? "Game Mode: " + gameMode.label : "Game Mode";
+    }
+
+    /**
+     * Title screen (vanilla): 200x20 stack at height/4 + 48 (clamped so the
+     * block always fits), Options/Quit split row, accessibility + globe
+     * icons left of it. All ids explicit - the disabled "Realms" button
+     * must NOT consume an id (the old implicit overload shifted Options/Quit
+     * to ids 4/5 while the input handler expected 3/4, so "Options" quit).
+     */
+    static List<ButtonDef> layoutTitleMenu(float w, float h) {
+        float bw = 200, bh = h_BUTTON, gap = 4;
+        float logoH = Math.min(274, Math.max(0, w - 20)) * 0.2f;  // 1280x256 logo ratio
+        float x = (w - bw) / 2f;
+        float y = Math.min(Math.max(h / 4f + 48, 20 + logoH + 8),
+                h - 4 * (bh + gap) - 12);
+        List<ButtonDef> defs = new ArrayList<>();
+        defs.add(new ButtonDef(1, x, y, bw, bh, "Singleplayer", true));
+        defs.add(new ButtonDef(2, x, y + (bh + gap), bw, bh, "Multiplayer", true));
+        defs.add(new ButtonDef(5, x, y + 2 * (bh + gap), bw, bh, "Minecraft Realms", false));
+        float y4 = y + 3 * (bh + gap);
+        defs.add(new ButtonDef(3, x, y4, 98, bh, "Options...", true));
+        defs.add(new ButtonDef(4, x + 102, y4, 98, bh, "Quit Game", true));
+        // two 20x20 icon buttons left of the Options row (vanilla layout:
+        // accessibility at w/2-148, language globe at w/2-124, 4 px gaps)
+        float iax = Math.max(2, w / 2f - 148);
+        float igx = Math.max(24, w / 2f - 124);
+        defs.add(new ButtonDef(6, iax, y4, 20, bh, "", true));
+        defs.add(new ButtonDef(7, igx, y4, 20, bh, "", true));
+        return defs;
+    }
+
+    /**
+     * Pause "Game Menu" (vanilla): Back to Game / Advancements+Statistics /
+     * Give Feedback+Report Bugs / Options...+Open to LAN / Save and Quit to
+     * Title. EVERY id is explicit (1 resume, 2 options, 3 LAN, 4 quit,
+     * 5 advancements, 6 statistics, 7 feedback, 8 bugs) - the sequential
+     * fallback silently produced a second id 3 here and quit fired LAN.
+     */
+    static List<ButtonDef> layoutPauseMenu(float w, float h, boolean lanEnabled) {
+        float bw = 200, bh = h_BUTTON, gap = 4;
+        // vanilla rows start at height/4 + 48; compact heights clamp the
+        // block on screen exactly like the title screen does
+        float by = Math.min(Math.max(h / 4f + 48, 24), h - 5 * (bh + gap) - 8);
+        float bx = (w - bw) / 2f;
+        List<ButtonDef> defs = new ArrayList<>();
+        defs.add(new ButtonDef(1, bx, by, bw, bh, "Back to Game", true));
+        defs.add(new ButtonDef(5, bx, by + (bh + gap), 98, bh, "Advancements", true));
+        defs.add(new ButtonDef(6, bx + 102, by + (bh + gap), 98, bh, "Statistics", true));
+        defs.add(new ButtonDef(7, bx, by + 2 * (bh + gap), 98, bh, "Give Feedback", true));
+        defs.add(new ButtonDef(8, bx + 102, by + 2 * (bh + gap), 98, bh, "Report Bugs", true));
+        defs.add(new ButtonDef(2, bx, by + 3 * (bh + gap), 98, bh, "Options...", true));
+        defs.add(new ButtonDef(3, bx + 102, by + 3 * (bh + gap), 98, bh,
+                "Open to LAN", lanEnabled));
+        defs.add(new ButtonDef(4, bx, by + 4 * (bh + gap), bw, bh,
+                "Save and Quit to Title", true));
+        return defs;
+    }
+
+    /** Death screen: Respawn + Title Screen, both centered. */
+    static List<ButtonDef> layoutDeadMenu(float w, float h) {
+        float bw = 200, bh = h_BUTTON;
+        float bx = (w - bw) / 2f;
+        List<ButtonDef> defs = new ArrayList<>();
+        defs.add(new ButtonDef(1, bx, h / 2f + 4, bw, bh, "Respawn", true));
+        defs.add(new ButtonDef(2, bx, h / 2f + 30, bw, bh, "Title Screen", true));
+        return defs;
+    }
+
+    /**
+     * Options screen, all three pages, one centered block per page (user
+     * request: options must be centered on BOTH axes like vanilla). The
+     * block centers in the space below the "Options" title (compact heights
+     * drop the title and use the full screen). Sliders come back flagged;
+     * the knob/value rendering is applied by {@link #drawOptionsSlider}.
+     * Pure static math: draw pass, click dispatch and the QA suite all call
+     * this one function with the same inputs.
+     */
+    static List<ButtonDef> layoutOptionsPage(int page, float w, float h, Options o,
+                                             String gameModeLabel, boolean gameModeEnabled) {
+        float bw = 310, bh = h_BUTTON, gap = 4;
+        float halfW = (bw - gap) / 2f;
+        float x = (w - bw) / 2f;
+        List<ButtonDef> defs = new ArrayList<>();
+        if (page == 0) {
+            // ---- main page: FOV slider + vanilla 2-column grid + Done ----
+            int rows = 7 + (h >= 200 ? 1 : 0);   // + optional "Credits" row
+            float blockH = rows * (bh + gap) - gap;
+            float y = blockTop(h, blockH);
+            defs.add(new ButtonDef(SLIDER_FOV, x, y, bw, bh, "FOV", true, true));
+            y += bh + gap;
+            defs.add(new ButtonDef(99, x, y, halfW, bh, "Online...", false));
+            defs.add(new ButtonDef(23, x + halfW + gap, y, halfW, bh, "Skin Customization...", true));
+            y += bh + gap;
+            defs.add(new ButtonDef(20, x, y, halfW, bh, "Video Settings...", true));
+            defs.add(new ButtonDef(99, x + halfW + gap, y, halfW, bh, "Language...", false));
+            y += bh + gap;
+            defs.add(new ButtonDef(99, x, y, halfW, bh, "Resource Packs...", false));
+            defs.add(new ButtonDef(99, x + halfW + gap, y, halfW, bh, "Telemetry Data...", false));
+            y += bh + gap;
+            defs.add(new ButtonDef(21, x, y, halfW, bh, "Music & Sounds...", true));
+            defs.add(new ButtonDef(22, x + halfW + gap, y, halfW, bh, "Controls...", true));
+            y += bh + gap;
+            defs.add(new ButtonDef(99, x, y, halfW, bh, "Chat Settings...", false));
+            defs.add(new ButtonDef(99, x + halfW + gap, y, halfW, bh, "Accessibility Settings...", false));
+            if (h >= 200) {
+                y += bh + gap;
+                defs.add(new ButtonDef(99, x, y, halfW, bh, "Credits & Attribution...", false));
+            }
+            y += bh + gap;
+            defs.add(new ButtonDef(9, (w - 200) / 2f, y, 200, bh, "Done", true));
+        } else if (page == 2) {
+            // ---- video page: RD/sens sliders + the toggle grid + Done ----
+            // (2 sliders + 6 button rows = 8 rows)
+            float blockH = 8 * (bh + gap) - gap;
+            float y = blockTop(h, blockH);
+            defs.add(new ButtonDef(SLIDER_RD, x, y, bw, bh, "Render Distance", true, true));
+            y += bh + gap;
+            defs.add(new ButtonDef(SLIDER_SENS, x, y, bw, bh, "Mouse Sensitivity", true, true));
+            y += bh + gap;
+            defs.add(new ButtonDef(1, x, y, halfW, bh, o.guiScaleLabel(), true));
+            defs.add(new ButtonDef(2, x + halfW + gap, y, halfW, bh,
+                    "Fullscreen: " + (o.fullscreen() ? "ON" : "OFF"), true));
+            y += bh + gap;
+            defs.add(new ButtonDef(3, x, y, halfW, bh,
+                    "Invert Y: " + (o.invertY() ? "ON" : "OFF"), true));
+            defs.add(new ButtonDef(4, x + halfW + gap, y, halfW, bh,
+                    "VSync: " + (o.vsync() ? "ON" : "OFF"), true));
+            y += bh + gap;
+            defs.add(new ButtonDef(5, x, y, halfW, bh, "Sound Options...", true));
+            defs.add(new ButtonDef(6, x + halfW + gap, y, halfW, bh, "Key Bindings...", true));
+            y += bh + gap;
+            defs.add(new ButtonDef(7, x, y, halfW, bh, o.graphicsLabel(), true));
+            defs.add(new ButtonDef(8, x + halfW + gap, y, halfW, bh,
+                    "Show FPS: " + (o.showFps() ? "ON" : "OFF"), true));
+            y += bh + gap;
+            defs.add(new ButtonDef(11, x, y, halfW, bh, gameModeLabel, gameModeEnabled));
+            defs.add(new ButtonDef(12, x + halfW + gap, y, halfW, bh,
+                    "Allow Cheats: " + (o.allowCheats() ? "ON" : "OFF"), true));
+            y += bh + gap;
+            defs.add(new ButtonDef(10, x, y, halfW, bh, o.viewBobbingLabel(), true));
+            defs.add(new ButtonDef(9, x + halfW + gap, y, halfW, bh, "Done", true));
+        } else {
+            // ---- sound page: six volume sliders + Mute/Video/Done row ----
+            float blockH = 7 * (bh + gap) - gap;
+            float y = blockTop(h, blockH);
+            defs.add(new ButtonDef(SLIDER_MASTER, x, y, bw, bh, "Master Volume", true, true));
+            y += bh + gap;
+            defs.add(new ButtonDef(SLIDER_MUSIC, x, y, bw, bh, "Music", true, true));
+            y += bh + gap;
+            defs.add(new ButtonDef(SLIDER_WEATHER, x, y, bw, bh, "Weather", true, true));
+            y += bh + gap;
+            defs.add(new ButtonDef(SLIDER_BLOCKS, x, y, bw, bh, "Blocks", true, true));
+            y += bh + gap;
+            defs.add(new ButtonDef(SLIDER_PLAYERS, x, y, bw, bh, "Players", true, true));
+            y += bh + gap;
+            defs.add(new ButtonDef(SLIDER_AMBIENT, x, y, bw, bh, "Ambient", true, true));
+            y += bh + gap;
+            float third = (bw - 2 * gap) / 3f;
+            defs.add(new ButtonDef(1, x, y, third, bh,
+                    "Mute: " + (o.muteAll() ? "ON" : "OFF"), true));
+            defs.add(new ButtonDef(2, x + third + gap, y, third, bh, "Video Options...", true));
+            defs.add(new ButtonDef(3, x + 2 * (third + gap), y, third, bh, "Done", true));
+        }
+        return defs;
+    }
+
+    /** Top y of a centered options block: centered in the usable area below
+     *  the screen title (compact heights drop the title). Pure helper so the
+     *  QA suite mirrors the exact centering rule. */
+    static float blockTop(float h, float blockH) {
+        float usableTop = h < 180 ? 4f : 20f;   // below the "Options" title
+        float usableBottom = h - 6f;
+        return usableTop + Math.max(0f, (usableBottom - usableTop - blockH) / 2f);
+    }
+
+    /** Key Bindings screen: action rows + Reset All + Done, one centered
+     *  block below the title (ids 1..N actions, N+1 reset, N+2 done). */
+    static List<ButtonDef> layoutKeysScreen(float w, float h, Options o, String rebinding) {
+        String[] actions = actionsForBindings();
+        float gap = 4;
+        // narrow GUI widths shrink the columns instead of drawing off-screen
+        float colW = Math.min(210, (w - 3 * gap) / 2f);
+        float x0 = (w - colW * 2 - gap) / 2f;
+        int rows = (actions.length + 1) / 2 + 1;   // action rows + Reset/Done row
+        float blockH = rows * (h_BUTTON + gap) - gap;
+        float usableTop = h < 320 ? 8f : h * 0.14f + 24f;
+        float y = usableTop + Math.max(0f, (h - 6f - usableTop - blockH) / 2f);
+        List<ButtonDef> defs = new ArrayList<>();
+        for (int i = 0; i < actions.length; i++) {
+            float bx = x0 + (i % 2) * (colW + gap);
+            float by = y + (i / 2) * (h_BUTTON + gap);
+            boolean capturing = actions[i].equals(rebinding);
+            String btnText = capturing ? "> press key <" : Options.keyName(o.key(actions[i]));
+            defs.add(new ButtonDef(i + 1, bx, by, colW, h_BUTTON,
+                    actionLabel(actions[i]) + ": " + btnText, !capturing));
+        }
+        float bx2 = x0;
+        float by2 = y + (actions.length + 1) / 2 * (h_BUTTON + gap);
+        defs.add(new ButtonDef(actions.length + 1, bx2, by2, colW, h_BUTTON, "Reset All", true));
+        defs.add(new ButtonDef(actions.length + 2, bx2 + colW + gap, by2, colW, h_BUTTON, "Done", true));
+        return defs;
+    }
+
     private void drawMenuScreen(int w, int h) {
         menuHits.clear();
         nextMenuId = 1;
@@ -10113,8 +10567,9 @@ public final class Game {
     }
 
     /** Brand string used by the title footer and the world list rows
-     *  (alpha 0.2.6: unified with Config.VERSION). */
-    private static final String VERSION_LABEL = "alpha 0.2.6";
+     *  (always the live Config.VERSION - a hardcoded label drifted one
+     *  release behind and showed the wrong version on the title screen). */
+    private static final String VERSION_LABEL = com.mineclone.Config.VERSION;
 
     /** Vanilla blocky MINECRAFT-style logo sprite, text fallback. */
     private void drawLogo(int w) {
@@ -10161,31 +10616,18 @@ public final class Game {
         ui.textRotated(sx, sy, splash, sc, angle, 1.0f, 1.0f, 0.0f, 1.0f);
         ui.flush();
 
-        // main menu button stack (vanilla): 200x20 buttons, 24 px row spacing,
-        // starting at height/4 + 48 like the original title screen.
-        float bw = 200, bh = h_BUTTON, gap = 4;
-        float x = (w - bw) / 2f;
-        float y = Math.min(Math.max(h / 4f + 48, 20 + logoH + 8),
-                h - 4 * (bh + gap) - 12);
-        // explicit ids: the disabled "Realms" button must NOT consume an id
-        // (the old implicit overload shifted Options/Quit to ids 4/5 while the
-        // input handler still expected 3/4, so clicking "Options..." quit the game)
-        menuButton(ui, x, y, bw, bh, "Singleplayer", true, 1);
-        menuButton(ui, x, y + (bh + gap), bw, bh, "Multiplayer", true, 2);
-        menuButton(ui, x, y + 2 * (bh + gap), bw, bh, "Minecraft Realms", false, 5);
-        float y4 = y + 3 * (bh + gap);
-        menuButton(ui, x, y4, 98, bh, "Options...", true, 3);
-        menuButton(ui, x + 102, y4, 98, bh, "Quit Game", true, 4);
-
-        // two 20x20 icon buttons left of the Options row (vanilla layout:
-        // accessibility at w/2-148, language globe at w/2-124, 4 px gaps)
-        float iax = Math.max(2, w / 2f - 148);
-        float igx = Math.max(24, w / 2f - 124);
-        menuButton(ui, iax, y4, 20, bh, "", true, 6);
-        menuButton(ui, igx, y4, 20, bh, "", true, 7);
+        // main menu button stack - ONE shared layout drives the draw and the
+        // click dispatch (see the shared-layout section for the rationale)
+        List<ButtonDef> defs = layoutTitleMenu(w, h);
+        ButtonDef iAcc = null, iGlobe = null;
+        for (ButtonDef b : defs) {
+            drawDef(b);
+            if (b.id() == 6) iAcc = b;
+            else if (b.id() == 7) iGlobe = b;
+        }
         ui.flush();
-        McAssets.drawAccessibility(ui, iax + 10, y4 + 10);
-        McAssets.drawGlobe(ui, igx + 10, y4 + 10);
+        McAssets.drawAccessibility(ui, iAcc.x() + 10, iAcc.y() + 10);
+        McAssets.drawGlobe(ui, iGlobe.x() + 10, iGlobe.y() + 10);
         ui.flush();
 
         // footer strings (classic layout, vanilla white + shadow)
@@ -10300,11 +10742,13 @@ public final class Game {
         menuInputField(ui, x, y, bw, bh, addrInput.toString(),
                 "e.g. 192.168.1.20:25565", true);
         y += bh + 8;
-        menuButton(ui, x, y, bw, bh, "Host New World (LAN)", true);
+        // explicit ids matching the dispatcher (seq ids worked here, but the
+        // shared-layout convention is explicit ids everywhere)
+        menuButton(ui, x, y, bw, bh, "Host New World (LAN)", true, 1);
         y += bh + 4;
-        menuButton(ui, x, y, bw, bh, "Join Server", true);
+        menuButton(ui, x, y, bw, bh, "Join Server", true, 2);
         y += bh + 4;
-        menuButton(ui, x, y, bw, bh, "Back", true);
+        menuButton(ui, x, y, bw, bh, "Back", true, 3);
         ui.textCentered(y + bh + 12,
                 "Host first, then share your IP; both players need this game on the same network",
                 1.0f, 0.7f, 0.72f, 0.8f, 0.85f);
@@ -10315,120 +10759,74 @@ public final class Game {
         menuHits.clear();
         nextMenuId = 1;
         sliderRects.clear();
-        Options o = Options.get();
         boolean compact = h < 180;   // tiny GUI: drop the title
         if (!compact) {
             ui.textCenteredShadowed(8, "Options", 1.0f, 1, 1, 1, 1);
         }
-
-        float bw = 310, bh = h_BUTTON, gap = 4;
-        float x = (w - bw) / 2f;
-        if (optionsPage == 0) {
-            // ---- main page: FOV slider + vanilla 2-column screen grid ----
-            float y = compact ? 10 : 24;
-            menuSlider(ui, SLIDER_FOV, x, y, bw, "FOV", Options.FOV_MIN,
-                    Options.FOV_MAX, o.fovDeg(), fovLabel(o.fovDeg()));
-            y += bh + gap + 4;
-            float halfW = (bw - gap) / 2f;
-            menuButton(ui, x, y, halfW, bh, "Online...", false, 99);            // disabled
-            menuButton(ui, x + halfW + gap, y, halfW, bh, "Skin Customization...", true, 23);
-            y += bh + gap;
-            menuButton(ui, x, y, halfW, bh, "Video Settings...", true, 20);
-            menuButton(ui, x + halfW + gap, y, halfW, bh, "Language...", false, 99);
-            y += bh + gap;
-            menuButton(ui, x, y, halfW, bh, "Resource Packs...", false, 99);
-            menuButton(ui, x + halfW + gap, y, halfW, bh, "Telemetry Data...", false, 99);
-            y += bh + gap;
-            menuButton(ui, x, y, halfW, bh, "Music & Sounds...", true, 21);
-            menuButton(ui, x + halfW + gap, y, halfW, bh, "Controls...", true, 22);
-            y += bh + gap;
-            menuButton(ui, x, y, halfW, bh, "Chat Settings...", false, 99);
-            menuButton(ui, x + halfW + gap, y, halfW, bh, "Accessibility Settings...", false, 99);
-            if (y + bh + 34 < h) {
-                y += bh + gap;
-                menuButton(ui, x, y, halfW, bh, "Credits & Attribution...", false, 99);
-            }
-            // Done, bottom center (vanilla 200 wide)
-            menuButton(ui, (w - 200) / 2f, h - 28, 200, bh, "Done", true, 9);
-        } else if (optionsPage == 2) {
-            // ---- video page: everything from the old video/controls page ----
-            float y = compact ? 10 : h / 2f - 84;
-            int rdEff = effRd();
-            String rdLabel = o.renderDistance() + " chunks"
-                    + (rdEff < o.renderDistance() ? " - eff " + rdEff : "");
-            menuSliderT(ui, SLIDER_RD, x, y, bw, "Render Distance",
-                    Options.rdSliderT(o.renderDistance()), rdLabel);
-            y += bh + gap;
-            menuSlider(ui, SLIDER_SENS, x, y, bw, "Mouse Sensitivity", Options.SENS_MIN,
-                    Options.SENS_MAX, o.mouseSens(),
-                    String.format(java.util.Locale.ROOT, "%.0f%%", (o.mouseSens() - Options.SENS_MIN)
-                            / (Options.SENS_MAX - Options.SENS_MIN) * 100));
-            y += bh + gap;
-            float halfW = (bw - gap) / 2f;
-            menuButton(ui, x, y, halfW, bh, o.guiScaleLabel(), true);            // id 1
-            menuButton(ui, x + halfW + gap, y, halfW, bh,
-                    "Fullscreen: " + (o.fullscreen() ? "ON" : "OFF"), true);     // id 2
-            y += bh + gap;
-            menuButton(ui, x, y, halfW, bh,
-                    "Invert Y: " + (o.invertY() ? "ON" : "OFF"), true);          // id 3
-            menuButton(ui, x + halfW + gap, y, halfW, bh,
-                    "VSync: " + (o.vsync() ? "ON" : "OFF"), true);               // id 4
-            y += bh + gap;
-            menuButton(ui, x, y, halfW, bh, "Sound Options...", true);           // id 5
-            menuButton(ui, x + halfW + gap, y, halfW, bh, "Key Bindings...", true); // id 6
-            y += bh + gap;
-            menuButton(ui, x, y, halfW, bh, o.graphicsLabel(), true);            // id 7
-            menuButton(ui, x + halfW + gap, y, halfW, bh,
-                    "Show FPS: " + (o.showFps() ? "ON" : "OFF"), true);          // id 8
-            y += bh + gap;
-            // in-game only: the switch is instant (Survival <-> Creative)
-            boolean inGame = worldActive && "pause".equals(optionsReturn);
-            String gmLabel = inGame ? "Game Mode: " + gameMode.label : "Game Mode";
-            menuButton(ui, x, y, halfW, bh, gmLabel, inGame, 11);
-            menuButton(ui, x + halfW + gap, y, halfW, bh,
-                    "Allow Cheats: " + (o.allowCheats() ? "ON" : "OFF"), true, 12);
-            y += bh + gap;
-            menuButton(ui, x, y, halfW, bh, o.viewBobbingLabel(), true, 10);
-            menuButton(ui, x + halfW + gap, y, halfW, bh, "Done", true, 9);
-            if (!compact && y + bh + 26 < h) {
-                ui.textCentered(y + bh + 16,
+        // ONE shared layout per page drives the draw AND the click dispatch
+        // (menuClick recomputes layoutOptionsPage with the same inputs) -
+        // the whole block is centered on both axes (see layoutOptionsPage)
+        List<ButtonDef> defs = layoutOptionsPage(optionsPage, w, h, Options.get(),
+                gameModeBtnLabel(), gameModeBtnEnabled());
+        for (ButtonDef d : defs) {
+            if (d.slider()) drawOptionsSlider(d);
+            else menuButton(ui, d.x(), d.y(), d.w(), d.h(), d.label(), d.enabled(), d.id());
+        }
+        // page footnotes under the centered block (when there is room)
+        if (!compact) {
+            ButtonDef last = defs.get(defs.size() - 1);
+            float bottom = last.y() + last.h();
+            if (optionsPage == 2 && bottom + 26 < h) {
+                ui.textCentered(bottom + 16,
                         "F11 toggles fullscreen anywhere  -  settings save to options.txt",
                         1.0f, 0.7f, 0.72f, 0.8f, 0.85f);
-            }
-        } else {
-            // ---- page 1: sound ----
-            float y = compact ? 10 : h / 2f - 120;
-            menuSlider(ui, SLIDER_MASTER, x, y, bw, "Master Volume", 0, 1,
-                    o.masterVolume(), o.muteAll() ? "MUTED" : o.volumeLabel(o.masterVolume()));
-            y += bh + gap;
-            menuSlider(ui, SLIDER_MUSIC, x, y, bw, "Music", 0, 1,
-                    o.musicVolume(), o.volumeLabel(o.musicVolume()));
-            y += bh + gap;
-            menuSlider(ui, SLIDER_WEATHER, x, y, bw, "Weather", 0, 1,
-                    o.weatherVolume(), o.volumeLabel(o.weatherVolume()));
-            y += bh + gap;
-            menuSlider(ui, SLIDER_BLOCKS, x, y, bw, "Blocks", 0, 1,
-                    o.blocksVolume(), o.volumeLabel(o.blocksVolume()));
-            y += bh + gap;
-            menuSlider(ui, SLIDER_PLAYERS, x, y, bw, "Players", 0, 1,
-                    o.playersVolume(), o.volumeLabel(o.playersVolume()));
-            y += bh + gap;
-            menuSlider(ui, SLIDER_AMBIENT, x, y, bw, "Ambient", 0, 1,
-                    o.ambientVolume(), o.volumeLabel(o.ambientVolume()));
-            y += bh + gap;
-            float third = (bw - 2 * gap) / 3f;
-            menuButton(ui, x, y, third, bh,
-                    "Mute: " + (o.muteAll() ? "ON" : "OFF"), true);               // id 1
-            menuButton(ui, x + third + gap, y, third, bh,
-                    "Video Options...", true);                                     // id 2
-            menuButton(ui, x + 2 * (third + gap), y, third, bh, "Done", true);      // id 3
-            if (!compact) {
-                ui.textCentered(y + bh + 16,
+            } else if (optionsPage == 1 && bottom + 26 < h) {
+                ui.textCentered(bottom + 16,
                         "Footsteps, mining, weather and music all follow these volumes",
                         1.0f, 0.7f, 0.72f, 0.8f, 0.85f);
             }
         }
         ui.flush();
+    }
+
+    /**
+     * Draws one slider control from the shared options layout: the knob
+     * fraction and value text come from live Options state, but the RECT
+     * comes from the same layout the click/drag dispatch uses, so knob and
+     * hit area can never drift apart.
+     */
+    private void drawOptionsSlider(ButtonDef d) {
+        Options o = Options.get();
+        switch (d.id()) {
+            case SLIDER_RD -> {
+                int rdEff = effRd();
+                String rdLabel = o.renderDistance() + " chunks"
+                        + (rdEff < o.renderDistance() ? " - eff " + rdEff : "");
+                menuSliderT(ui, SLIDER_RD, d.x(), d.y(), d.w(), d.label(),
+                        Options.rdSliderT(o.renderDistance()), rdLabel);
+            }
+            case SLIDER_FOV -> menuSlider(ui, SLIDER_FOV, d.x(), d.y(), d.w(),
+                    d.label(), Options.FOV_MIN, Options.FOV_MAX,
+                    o.fovDeg(), fovLabel(o.fovDeg()));
+            case SLIDER_SENS -> menuSlider(ui, SLIDER_SENS, d.x(), d.y(), d.w(),
+                    d.label(), Options.SENS_MIN, Options.SENS_MAX, o.mouseSens(),
+                    String.format(java.util.Locale.ROOT, "%.0f%%", (o.mouseSens() - Options.SENS_MIN)
+                            / (Options.SENS_MAX - Options.SENS_MIN) * 100));
+            case SLIDER_MASTER -> menuSlider(ui, SLIDER_MASTER, d.x(), d.y(), d.w(),
+                    d.label(), 0, 1, o.masterVolume(),
+                    o.muteAll() ? "MUTED" : o.volumeLabel(o.masterVolume()));
+            case SLIDER_MUSIC -> menuSlider(ui, SLIDER_MUSIC, d.x(), d.y(), d.w(),
+                    d.label(), 0, 1, o.musicVolume(), o.volumeLabel(o.musicVolume()));
+            case SLIDER_WEATHER -> menuSlider(ui, SLIDER_WEATHER, d.x(), d.y(), d.w(),
+                    d.label(), 0, 1, o.weatherVolume(), o.volumeLabel(o.weatherVolume()));
+            case SLIDER_BLOCKS -> menuSlider(ui, SLIDER_BLOCKS, d.x(), d.y(), d.w(),
+                    d.label(), 0, 1, o.blocksVolume(), o.volumeLabel(o.blocksVolume()));
+            case SLIDER_PLAYERS -> menuSlider(ui, SLIDER_PLAYERS, d.x(), d.y(), d.w(),
+                    d.label(), 0, 1, o.playersVolume(), o.volumeLabel(o.playersVolume()));
+            case SLIDER_AMBIENT -> menuSlider(ui, SLIDER_AMBIENT, d.x(), d.y(), d.w(),
+                    d.label(), 0, 1, o.ambientVolume(), o.volumeLabel(o.ambientVolume()));
+            default -> { }
+        }
     }
 
     /** Vanilla FOV slider label: Normal at 70, Quake Pro at 110. */
@@ -10440,31 +10838,17 @@ public final class Game {
 
     /** Key Bindings screen: click an action, then press the new key. */
     private void drawKeysScreen(int w, int h) {
-        Options o = Options.get();
         boolean compact = h < 320;
         if (!compact) {
             ui.textCentered(h * 0.14f + 1, "Key Bindings", 2.0f, 0, 0, 0, 0.7f);
             ui.textCentered(h * 0.14f, "Key Bindings", 2.0f, 1, 1, 1, 0.95f);
         }
-
-        String[] actions = actionsForBindings();
-        float colW = 210, gap = 4;
-        float x0 = (w - colW * 2 - gap) / 2f;
-        float y = compact ? 8 : h / 2f - 74;
-        for (int i = 0; i < actions.length; i++) {
-            float bx = x0 + (i % 2) * (colW + gap);
-            float by = y + (i / 2) * (h_BUTTON + gap);
-            String label = actionLabel(actions[i]);
-            boolean capturing = actions[i].equals(rebindingAction);
-            String btnText = capturing ? "> press key <" : Options.keyName(o.key(actions[i]));
-            menuButton(ui, bx, by, colW, h_BUTTON, label + ": " + btnText, !capturing);
-        }
-        float bx2 = x0;
-        float by2 = y + (actions.length + 1) / 2 * (h_BUTTON + gap);
-        menuButton(ui, bx2, by2, colW, h_BUTTON, "Reset All", true);                    // N+1
-        menuButton(ui, bx2 + colW + gap, by2, colW, h_BUTTON, "Done", true);            // N+2
+        // ONE shared layout drives the draw AND the click dispatch
+        List<ButtonDef> defs = layoutKeysScreen(w, h, Options.get(), rebindingAction);
+        for (ButtonDef b : defs) drawDef(b);
         if (!compact) {
-            ui.textCentered(by2 + h_BUTTON + 16,
+            ButtonDef last = defs.get(defs.size() - 1);
+            ui.textCentered(last.y() + last.h() + 16,
                     "Click an action, then press the new key (ESC cancels)",
                     1.0f, 0.7f, 0.72f, 0.8f, 0.85f);
         }

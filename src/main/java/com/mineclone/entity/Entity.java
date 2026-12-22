@@ -24,6 +24,20 @@ public abstract class Entity {
 
     public double halfW() { return width / 2; }
 
+    /**
+     * True when this entity should FLOAT AT the water surface (USER rule:
+     * every mob swims). Plain entities (items, arrows, ...) keep the legacy
+     * sink-slowly buoyancy so item drops and projectiles behave exactly as
+     * before.
+     */
+    protected boolean surfaceFloats() { return false; }
+
+    /** Surface-float controller constants (mobs only). The rise/sink pair
+     *  switches exactly at the waterline probe, so the body settles into a
+     *  soft bob with the top of its AABB at the surface. */
+    private static final double SURF_LIFT = 9.0;     // net rise ~ +2.4 with GRAVITY 30
+    private static final double SURF_RISE_CAP = 1.6; // never launches out of the water
+
     /** Gravity + water buoyancy for one fixed step. */
     protected void applyGravity(World w, double dt, double gravity) {
         int feetBlock = w.getBlock((int) Math.floor(x), (int) Math.floor(y + 0.2), (int) Math.floor(z));
@@ -33,14 +47,34 @@ public abstract class Entity {
 
         if (inWater) {
             boolean lava = Block.isLava(feetBlock) || Block.isLava(midBlock);
-            double drag = lava ? 0.10 : 0.25;   // lava drags much harder
-            double lift = lava ? 2.0 : 6.0;
-            double cap  = lava ? 1.2 : 2.6;
-            vy -= gravity * drag * dt;
-            if (vy < -1.6 - (lava ? 0.6 : 0)) vy = -1.6 - (lava ? 0.6 : 0);
-            // gentle buoyancy when submerged
-            vy += lift * dt;
-            if (vy > cap) vy = cap;
+            if (!lava && surfaceFloats()) {
+                // Surface-float swimmers (USER "animals swim, not just the
+                // player"): a body whose top is still under water rises
+                // steadily, a body whose top cleared the line sinks back
+                // gently - the probe flips right at the waterline, so the
+                // mob bobs there instead of sinking to the pond floor.
+                // Shallow water keeps the top block dry, so wading mobs
+                // still stand on the bottom.
+                int topBlock = w.getBlock((int) Math.floor(x),
+                        (int) Math.floor(y + height * 0.9), (int) Math.floor(z));
+                if (Block.isWater(topBlock)) {
+                    vy += (SURF_LIFT - gravity * 0.22) * dt;
+                    if (vy > SURF_RISE_CAP) vy = SURF_RISE_CAP;
+                } else {
+                    vy -= gravity * 0.12 * dt;
+                    if (vy < -1.1) vy = -1.1;
+                }
+                vy *= Math.exp(-2.0 * dt);   // water drag damps the bob
+            } else {
+                double drag = lava ? 0.10 : 0.25;   // lava drags much harder
+                double lift = lava ? 2.0 : 6.0;
+                double cap  = lava ? 1.2 : 2.6;
+                vy -= gravity * drag * dt;
+                if (vy < -1.6 - (lava ? 0.6 : 0)) vy = -1.6 - (lava ? 0.6 : 0);
+                // gentle buoyancy when submerged
+                vy += lift * dt;
+                if (vy > cap) vy = cap;
+            }
         } else {
             vy -= gravity * dt;
             if (vy < -Config.TERMINAL_VELOCITY) vy = -Config.TERMINAL_VELOCITY;

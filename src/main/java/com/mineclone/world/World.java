@@ -1666,9 +1666,9 @@ public final class World {
                 expected = min == Integer.MAX_VALUE ? 99 : min + 1;
                 if (expected > 7) expected = 99;
             }
-            // vanilla spread range: lava travels 3 blocks from the source
-            // (levels 1..4) while water travels 7
-            if (lava && expected > 4 && expected <= 7) expected = 99;
+            // USER RULE: water AND lava share the same spread reach - lava
+            // columns/levels climb to 7 exactly like water (its slower tick
+            // rate is what keeps the feel different, not the range).
             if (expected != level) {
                 setBlockDirect(x, y, z,
                         expected <= 8 ? Block.fluidAt(src, expected) : Block.AIR);
@@ -1697,7 +1697,8 @@ public final class World {
 
         int spread = (level == 8) ? 1 : level + 1;   // a landing waterfall
                 // spreads like classic run-off (level 1); sources spread 1, too
-        int maxSpread = lava ? 4 : 7;                // vanilla lava range = 3 blocks
+        int maxSpread = 7;                           // USER RULE: same 7-block
+                // reach for water AND lava (cross-fluid conversions untouched)
         if (spread <= maxSpread) {
             for (int[] d : HORIZONTAL_DIRS) {
                 int nx = x + d[0], nz = z + d[1];

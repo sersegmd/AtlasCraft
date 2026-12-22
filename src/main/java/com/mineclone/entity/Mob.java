@@ -49,6 +49,31 @@ public final class Mob extends Entity {
         return type == Type.BEE || type == Type.DOLPHIN;
     }
 
+    /**
+     * USER rule "animals swim, not just the player": EVERY mob type floats
+     * and swims. Entity.applyGravity's surface-float branch lifts a fully
+     * submerged body up and lets a surfaced body sink back, so pigs, zombies,
+     * golems... bob with the top of their body at the waterline instead of
+     * sinking to the pond floor. The AI branches below are untouched - water
+     * changes the physics, not the behaviour (hostiles still chase, passive
+     * mobs still wander). Drowning is intentionally not implemented.
+     */
+    @Override
+    protected boolean surfaceFloats() { return true; }
+
+    /**
+     * Per-type swim speed multiplier while the body is in water. Aquatic
+     * mobs swim faster (dolphins much faster); land mobs keep their AI
+     * speed (the water drag is the slowdown, like wading).
+     */
+    private double waterSpeedMul() {
+        return switch (type) {
+            case DOLPHIN -> 1.5;
+            case AXOLOTL -> 1.3;
+            default -> 1.0;
+        };
+    }
+
     /** A player the mob can chase and attack (local or networked). */
     public interface Target {
         double getX();
@@ -939,11 +964,24 @@ public final class Mob extends Entity {
             }
         }
 
-        approachSpeed(wishX, wishZ, wishX != 0 ? 8 : 6, dt);
+        // USER "animals swim": in water the wish direction carries the
+        // per-type swim multiplier, and horizontal damping drops below the
+        // land values (accel 10 vs 8 while paddling, decel 3 vs 6 while
+        // drifting) so swimmers glide instead of stopping dead - the AI
+        // targets above are unchanged, only the physics differ.
+        if (inWater) {
+            double mul = waterSpeedMul();
+            wishX *= mul;
+            wishZ *= mul;
+        }
+        approachSpeed(wishX, wishZ,
+                wishX != 0 ? (inWater ? 10 : 8) : (inWater ? 3 : 6), dt);
         applyGravity(world, dt, Config.GRAVITY);
         // R3-A flyers/swimmers steer vertically with wishY instead of gravity
         if (type == Type.BEE) {
-            vy = wishY;
+            // bees keep flying in water: they always climb (swim-fly out)
+            // instead of the water overriding their flight steering
+            vy = inWater ? Math.max(wishY, 0.9) : wishY;
         } else if (type == Type.DOLPHIN && inWater) {
             vy = wishY != 0 ? wishY : Math.min(vy, 0.8);
         } else if (type == Type.AXOLOTL && inWater && wishY != 0) {
@@ -964,6 +1002,15 @@ public final class Mob extends Entity {
         // like the player's own jump rule
         if (collidedXZ && onGround && !isAquaticOrFlying()) {
             vy = Config.JUMP_VELOCITY;
+        }
+        // swimmers pressed against a shore wall paddle up and over it: a
+        // half-strength hop while horizontally blocked in water and sinking
+        // (one hop per bob cycle - aquatic mobs steer themselves and bees
+        // climb on their own, so they skip this). Freshly placed water can
+        // never trap a mob: the buoyancy above lifts it, this hop climbs
+        // the rim.
+        if (collidedXZ && inWater && !isAquaticOrFlying() && vy < 0) {
+            vy = 1.7;
         }
 
         // ---- walk animation: stride phase + smoothed amount ----

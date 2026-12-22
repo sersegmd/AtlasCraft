@@ -27,19 +27,24 @@ import java.util.Random;
  *    per logical name (plus playback-rate "pitch jitter" re-renders),
  *  - six mix channels (Music / Weather / Blocks / Players / Ambient / UI)
  *    each with its own volume slider under a master volume + mute,
+ *  - REAL background music (MusicPlayer): the two OGG Vorbis tracks shipped
+ *    in {@code /sounds/music/} (menu: minecraft.ogg, world: os_piano.ogg)
+ *    are the only music - decoded at runtime with stb_vorbis on a daemon
+ *    thread and streamed through a {@code SourceDataLine}, with idempotent
+ *    context control: musicMenu() / musicWorld() / musicStop(),
  *  - 3D positional playback: distance attenuation and stereo panning
  *    relative to the camera yaw,
  *  - random variant selection + gain jitter to avoid repetition,
  *  - the generic "mob_death" event aliases onto every per-mob death pool
  *    (death_pig, death_zombie, ...) so both call styles resolve,
  *  - a global voice cap so sounds never pile up into noise,
- *  - seamless ambient loops (wind, rain, cave, birds, crickets, water,
- *    underwater) crossfaded by game state every tick. Every wav in the
- *    library is converted from the user-supplied sound packs (rule: sounds
- *    come ONLY from the user's files - no synthesized audio is shipped or
- *    generated at runtime). "jump" has no vanilla recording and is aliased
- *    onto the real step_grass pool; the MUSIC channel is silent because the
- *    packs contain no music tracks.
+ *  - NO ambient loops: the wind / cave / birds / crickets / water /
+ *    underwater beds and every random ambient one-shot were removed at the
+ *    user's request (they all started by themselves right after world
+ *    creation and read as random noise). Only the WEATHER system's own
+ *    rain loop (while it actually rains) and thunder one-shots remain;
+ *    setAmbientTargets / setMusicEnvironment / setUnderwaterAmbient stay
+ *    as safe no-ops so the per-tick callers keep compiling.
  *  - full graceful degradation: on a machine with no audio device the
  *    engine reports {@code available() == false} and every call no-ops.
  */
@@ -68,20 +73,20 @@ public final class SoundManager {
     private long lastAnyVoiceNs = 0;
     private final Map<String, Long> lastVoiceNs = new HashMap<>();
 
-    // loop clips (kept always running at low gain, crossfaded)
-    private Clip loopWind, loopRain, loopCave, loopBirds, loopCrickets, loopWater,
-            loopUnderwater;
-    private float gWind, gRain, gCave, gBirds, gCrickets, gWater, gUnderwater; // current gains 0..1
-    private float tWind, tRain, tCave, tBirds, tCrickets, tWater, tUnderwater; // target gains
-    // NOTE: the old runtime-synthesized ambient piano (MusicPlayer) was removed:
-    // the user rule is that every sound must come from the supplied sound packs,
-    // and those packs contain no music tracks - so the MUSIC channel is silent.
+    // weather loop clip (rain while it actually rains - the ONLY ambient bed
+    // left; wind / cave / birds / crickets / water / underwater were removed
+    // per the user's "remove ALL random background sounds" request)
+    private Clip loopRain;
+    private float gRain, tRain;   // current / target rain gains 0..1
 
     private int activeVoices = 0;
 
     // listener state (updated every tick by the game)
     private double lx, ly, lz;
     private float yawRad;
+
+    /** Last constructed engine (Game builds its own) - see {@link #shared()}. */
+    private static volatile SoundManager sharedInstance;
 
     // ---- channel volumes 0..1 (set from Options) -----------------------------
     private final float[] channelVol = new float[Channel.values().length];
@@ -111,13 +116,17 @@ public final class SoundManager {
 
     public void setChannelVolume(Channel c, float v01) {
         channelVol[c.ordinal()] = Math.max(0f, Math.min(1f, v01));
+        if (c == Channel.MUSIC) pushMusicVolume();
     }
 
     public float channelVolume(Channel c) { return channelVol[c.ordinal()]; }
 
-    public void setMasterVolume(float v01) { masterVol = Math.max(0f, Math.min(1f, v01)); }
+    public void setMasterVolume(float v01) {
+        masterVol = Math.max(0f, Math.min(1f, v01));
+        pushMusicVolume();
+    }
     public float masterVolume() { return masterVol; }
-    public void setMuted(boolean m) { muted = m; }
+    public void setMuted(boolean m) { muted = m; pushMusicVolume(); }
     public boolean muted() { return muted; }
 
     // ---- resource loading ------------------------------------------------------
@@ -253,14 +262,11 @@ public final class SoundManager {
         // already use low volumes (0.35/0.6), so it reads as a soft scuff.
         Sample[] stepGrass = library.get("step_grass");
         if (stepGrass != null) library.put("jump", stepGrass);
-        // loops are loaded individually (a missing loop is skipped too)
-        loopWind  = makeLoopClip("wind_loop");
-        loopRain  = makeLoopClip("rain_loop");
-        loopCave  = makeLoopClip("cave_loop");
-        loopBirds = makeLoopClip("birds_loop");
-        loopCrickets = makeLoopClip("crickets_loop");
-        loopWater = makeLoopClip("water_loop");
-        loopUnderwater = makeLoopClip("underwater_loop");
+        // only the weather system's rain loop is loaded: the ambient wind /
+        // cave / birds / crickets / water / underwater beds are gone (user
+        // request: no sounds that start by themselves at world entry), so
+        // their boot-log "ambient loop unavailable" spam is gone with them
+        loopRain = makeLoopClip("rain_loop");
 
         // Generic death alias: the game's legacy call site plays "mob_death"
         // for every mob (Game.playMobSounds). Merge all per-mob death pools
@@ -362,12 +368,20 @@ public final class SoundManager {
                 setGain(c, 0.0001f);
             } catch (Throwable t) {
                 if (c != null) c.close();
-                throw new IOException("cannot open loop " + name + ": " + t);
+                throw new IOException("cannot open loop " + name, t);
             }
             loops.add(c);
             return c;
         } catch (Throwable t) {
-            System.out.println("[audio] ambient loop unavailable, skipped: " + name);
+            // no-device failures (headless CI) stay silent: the machine simply
+            // has no lines, and the user request was to keep the boot log free
+            // of the ambient loop "unavailable, skipped" noise
+            Throwable root = (t instanceof IOException && t.getCause() != null)
+                    ? t.getCause() : t;
+            if (!(root instanceof IllegalArgumentException)
+                    && !(root instanceof javax.sound.sampled.LineUnavailableException)) {
+                System.out.println("[audio] ambient loop unavailable, skipped: " + name);
+            }
             return null;
         }
     }
@@ -408,9 +422,50 @@ public final class SoundManager {
 
     private void startLoops() {
         for (Clip c : loops) c.start();
-        // No generative music: the user rule is that every sound must come from
-        // the supplied sound packs, and they contain no music tracks, so the
-        // MUSIC channel stays silent instead of playing synthesized audio.
+        // No generative music (user rule): the two real OGG tracks under
+        // /sounds/music/ are the only music - see MusicPlayer / musicMenu().
+    }
+
+    // ---- real background music (two shipped OGG tracks) --------------------------
+
+    /**
+     * Shared engine instance: whoever constructs first wins (Game builds its
+     * own instance during world boot), so the integrator contract
+     * {@code SoundManager.shared().musicMenu()/musicWorld()} always drives the
+     * same engine the game already uses. The music itself lives in the global
+     * {@link MusicPlayer} singleton, so every SoundManager instance stays
+     * consistent about what is playing.
+     */
+    public static synchronized SoundManager shared() {
+        if (sharedInstance == null) sharedInstance = new SoundManager();
+        return sharedInstance;
+    }
+
+    /** Menu context: starts/continues looping minecraft.ogg (idempotent). */
+    public void musicMenu() {
+        if (!available) return;
+        pushMusicVolume();
+        MusicPlayer.shared().playContext(MusicPlayer.CTX_MENU);
+    }
+
+    /** In-world context: starts/continues looping os_piano.ogg (idempotent). */
+    public void musicWorld() {
+        if (!available) return;
+        pushMusicVolume();
+        MusicPlayer.shared().playContext(MusicPlayer.CTX_WORLD);
+    }
+
+    /** Fades the music out (~1.5 s) and stops the playback line. */
+    public void musicStop() {
+        if (!available) return;
+        MusicPlayer.shared().playContext(MusicPlayer.CTX_NONE);
+    }
+
+    /** Feeds the MUSIC channel volume + mute into the music player. */
+    private void pushMusicVolume() {
+        if (!available) return;
+        MusicPlayer.shared().setVolume(
+                channelVol[Channel.MUSIC.ordinal()] * masterVol, muted);
     }
 
     // ---- playback core ---------------------------------------------------------
@@ -521,63 +576,51 @@ public final class SoundManager {
 
     // ---- per-tick ambient mixing -------------------------------------------------
 
-    /** Sets loop target volumes from the game state (called every tick).
-     *  E6 (user rule: no sounds that play by themselves): the constant wind
-     *  bed and the cave whoosh loop are GONE in clear weather / open air -
-     *  wind only rides on visible rain, and the cave loop stays silent.
-     *  Rain, birds, crickets, water and underwater remain: they are tied to
-     *  conditions the player can SEE (weather, time of day, water nearby). */
+    /**
+     * Sets loop target volumes from the game state (called every tick).
+     * USER RULE ("remove ALL the random background sounds"): every ambient
+     * bed that used to start by itself at world entry (wind, cave, birds,
+     * crickets, water, underwater) is GONE - the only loop still driven
+     * from here is the weather system's own rain loop while it rains, which
+     * is an explicit storm feature, not random noise. The signature stays
+     * (Game.java reports the environment every tick); the removed targets
+     * are simply ignored.
+     */
     public void setAmbientTargets(boolean raining, boolean thundering,
-                                  float dayness,     // 0 night .. 1 day
+                                  float dayness,     // 0 night .. 1 day (ignored now)
                                   boolean underground,
-                                  float nearWater) { // 0..1 closeness to open water
-        // E6b (calmer ambience): every bed runs at a gentler level so two
-        // loops sounding together read as atmosphere, not as noise.
-        tWind = raining ? 0.15f : 0f;
+                                  float nearWater) { // closeness to water (ignored now)
         tRain = raining ? 0.55f : 0f;
-        tCave = 0f;
-        tBirds = dayness > 0.5f && !raining ? 0.30f * dayness : 0f;
-        tCrickets = dayness < 0.35f && !raining ? 0.28f * (1f - dayness / 0.35f) : 0f;
-        tWater = 0.45f * nearWater;
     }
 
-    /** Reports the environment every tick. The generative music is gone (user
-     *  rule: sounds come only from the packs), so this drives the underwater
-     *  ambience loop: the game already reports the player's submersion here,
-     *  so no extra hook is required. */
+    /** Reports the environment every tick. Kept as a safe no-op: the
+     *  underwater ambience loop was removed with the other ambient beds
+     *  (user rule: no background sounds that start by themselves), and the
+     *  real music is driven by musicMenu()/musicWorld(), not by mood. */
     public void setMusicEnvironment(boolean underground, boolean night, boolean underwater) {
-        tUnderwater = underwater ? 0.75f : 0f;
+        // intentional no-op (ambient beds removed)
     }
 
-    /** Explicit underwater ambience control (0..1) for callers that track
-     *  submersion themselves; setMusicEnvironment already feeds this. */
+    /** Kept as a safe no-op: the underwater ambience loop was removed. */
     public void setUnderwaterAmbient(float v01) {
-        tUnderwater = Math.max(0f, Math.min(1f, v01));
+        // intentional no-op (ambient beds removed)
     }
 
-    /** Smooths loop gains toward their targets (called every tick). */
+    /** Smooths loop gains toward their targets (called every tick); also
+     *  pushes the MUSIC channel volume into the real-music player. */
     public void tickLoops(float dt) {
         if (!available) return;
         float k = Math.min(1f, dt * 0.8f);   // slower fade: gentle in, gentle out
-        gWind += (tWind - gWind) * k;
         gRain += (tRain - gRain) * k;
-        gCave += (tCave - gCave) * k;
-        gBirds += (tBirds - gBirds) * k;
-        gCrickets += (tCrickets - gCrickets) * k;
-        gWater += (tWater - gWater) * k;
-        gUnderwater += (tUnderwater - gUnderwater) * k;
 
         float master = muted ? 0f : masterVol;
-        if (loopWind != null)    setGain(loopWind, gWind * channelVol[Channel.AMBIENT.ordinal()] * master);
-        if (loopRain != null)    setGain(loopRain, gRain * channelVol[Channel.WEATHER.ordinal()] * master);
-        if (loopCave != null)    setGain(loopCave, gCave * channelVol[Channel.AMBIENT.ordinal()] * master);
-        if (loopBirds != null)   setGain(loopBirds, gBirds * channelVol[Channel.AMBIENT.ordinal()] * master);
-        if (loopCrickets != null) setGain(loopCrickets, gCrickets * channelVol[Channel.AMBIENT.ordinal()] * master);
-        if (loopWater != null)   setGain(loopWater, gWater * channelVol[Channel.AMBIENT.ordinal()] * master);
-        if (loopUnderwater != null) setGain(loopUnderwater, gUnderwater * channelVol[Channel.AMBIENT.ordinal()] * master);
+        if (loopRain != null) setGain(loopRain, gRain * channelVol[Channel.WEATHER.ordinal()] * master);
+        pushMusicVolume();   // music volume rides the per-tick update
     }
 
-    /** One-shot thunder at a random far-away direction (distant, not deafening). */
+    /** One-shot thunder at a random far-away direction (distant, not deafening).
+     *  KEPT: thunder is the weather system's own explicit storm sound, not a
+     *  random ambient bed. */
     public void playThunder() {
         if (!available) return;
         String name = rng.nextBoolean() ? "thunder_0" : "thunder_1";
@@ -596,6 +639,7 @@ public final class SoundManager {
             try { c.stop(); c.close(); } catch (Throwable ignored) {}
         }
         loops.clear();
+        MusicPlayer.shared().hardStop();   // park the real-music player too
     }
 
     // ---- self-test helper --------------------------------------------------------

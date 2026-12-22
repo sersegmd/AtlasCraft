@@ -1292,6 +1292,30 @@ public final class Main {
             }
             System.out.println("[PASS] R3 integration suites (mobs, item behavior, "
                     + "world systems, ui/music/command)");
+
+            // ---- alpha 0.2.7 agent wave suites -------------------------------------
+            //  A: loader centering + fixed-seed cached panorama + menu layout
+            //     single-source dispatch (the quit/LAN id-collision regression),
+            //  B: real shipped music tracks (STBVorbis decode, no-audio safe),
+            //  C: uniform sea level, 7/7 fluid spread, continuous water surface,
+            //     every mob swims. Each is self-contained (own runner, own count).
+            int[] agentTotals = { 0, 0, 0 };
+            String[][] agentSuites = {
+                    { "com.mineclone.QaAgentA", "AGENT-A ui suite" },
+                    { "com.mineclone.QaAgentB", "AGENT-B audio suite" },
+                    { "com.mineclone.QaAgentC", "AGENT-C water suite" } };
+            for (int i = 0; i < agentSuites.length; i++) {
+                try {
+                    Class<?> qa = Class.forName(agentSuites[i][0]);
+                    int checks = (Integer) qa.getMethod("runAll").invoke(null);
+                    agentTotals[i] = checks;
+                    softCheck(agentSuites[i][1] + " (" + checks + " checks)", true);
+                } catch (Throwable t) {
+                    System.err.println("[FAIL] " + agentSuites[i][1] + " threw " + t);
+                    failures++;
+                    selfFails++;
+                }
+            }
         } catch (AssertionError e) {
             System.err.println("[FAIL] " + e.getMessage());
             failures++;

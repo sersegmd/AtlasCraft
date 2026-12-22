@@ -609,19 +609,17 @@ public final class TextureAtlas {
         return out;
     }
 
-    /** Pristine real water pixel + travelling wave trains (same motion the
-     *  procedural tile 11 painter uses, scaled for the blue-tinted vanilla
-     *  base; alpha kept - the vanilla water alpha comes from the bake). */
+    /** Pristine real water pixel + the shared subtle TILEABLE wave (same
+     *  painter math as the procedural tile, scaled down for the blue-tinted
+     *  vanilla base; alpha kept - the vanilla water alpha comes from the
+     *  bake). No crest bands / sparkle dashes: they tiled once per block
+     *  into the repeating-pattern artifact on every water surface. */
     private static int[] animatedRealWaterPx(int[] base, int px, int py) {
-        float w1 = (float) Math.sin((px * 0.85 + py * 1.35) * 0.85 + animPhase * 0.55);
-        float w2 = (float) Math.sin((px * 0.55 - py * 0.95) * 0.65 - animPhase * 0.34);
-        int wave = Math.round((w1 + w2) * 8f);
-        int crest = wave > 10 ? 14 : 0;
-        int sparkle = ((px * 7 + py * 13 + animPhase * 3) % 131) < 5 ? 20 : 0;
+        int wave = Math.round(waterWave(px, py, animPhase) * 1.4f);
         return new int[] {
                 clamp255(base[0] + wave / 2),
-                clamp255(base[1] + wave + crest / 2 + sparkle / 2),
-                clamp255(base[2] + wave / 2 + crest + sparkle),
+                clamp255(base[1] + wave),
+                clamp255(base[2] + wave / 2),
                 base[3]};
     }
 
@@ -1511,16 +1509,16 @@ public final class TextureAtlas {
                 return new int[] {0, 0, 0, 0};                    // see-through
             }
             case T_WATER: {
-                // Vivid classic blue with two travelling wave trains that
-                // clearly MOVE diagonally (the phase advances every frame).
-                float w1 = (float) Math.sin((px * 0.85 + py * 1.35) * 0.85 + animPhase * 0.55);
-                float w2 = (float) Math.sin((px * 0.55 - py * 0.95) * 0.65 - animPhase * 0.34);
-                int wave = Math.round((w1 + w2) * 8f);
+                // Smooth uniform classic blue with a very subtle TILEABLE
+                // wave train (see waterWave): the old painter mixed
+                // non-periodic frequencies with fixed-position crest bands
+                // and sparkle dashes, which repeat once per block on the
+                // fract()-tiled surface - the "repeating pattern" artifact.
+                float w = waterWave(px, py, animPhase) * 2.2f;
                 int n = rnd(px, py, t, 11) - 5;
-                int crest = wave > 10 ? 16 : 0;          // bright wave crests
-                int sparkle = ((px * 7 + py * 13 + animPhase * 3) % 131) < 5 ? 26 : 0;
-                return new int[] {30 + n + wave / 2, 84 + n + wave + crest / 2 + sparkle / 2,
-                        225 + n + wave + crest + sparkle, 219};
+                int wave = Math.round(w);
+                return new int[] {30 + n + wave / 2, 84 + n + wave,
+                        225 + n + wave / 2, 219};
             }
             case T_LAVA: {
                 // animated lava: slow churn between bright hot spots and dark crust
@@ -2069,15 +2067,27 @@ public final class TextureAtlas {
 
     // ---- New tile painters (chest / furnace / farmland / crops / door / bed) --
 
-    /** Sheet water base + travelling wave trains (kept alive over the pack). */
+    /**
+     * Tileable water wave in [-1.6..1.6], shared by every water painter.
+     * Both spatial frequencies are integer multiples of 2*pi/16, so a 16x16
+     * tile repeats across the fract()-tiled surface with NO phase jump at
+     * the tile edges (the old painters ran non-periodic trains, which drew
+     * a seam grid around every block), and the phase term drifts the trains
+     * so the surface still animates. Amplitude stays tiny on purpose: a
+     * uniform, one-body look.
+     */
+    private static float waterWave(int px, int py, double phase) {
+        float w1 = (float) Math.sin((px + py) * (Math.PI / 8.0) + phase * 0.55);
+        float w2 = (float) Math.sin((px - py) * (Math.PI / 4.0) - phase * 0.34);
+        return w1 + w2 * 0.6f;
+    }
+
+    /** Sheet water base + the shared subtle tileable wave (kept alive over
+     *  the pack; alpha stays 219 like the procedural tile). */
     private static int[] animatedWaterPx(int[] base, int px, int py) {
-        float w1 = (float) Math.sin((px * 0.85 + py * 1.35) * 0.85 + animPhase * 0.55);
-        float w2 = (float) Math.sin((px * 0.55 - py * 0.95) * 0.65 - animPhase * 0.34);
-        int wave = Math.round((w1 + w2) * 8f);
-        int crest = wave > 10 ? 14 : 0;
-        int sparkle = ((px * 7 + py * 13 + animPhase * 3) % 131) < 5 ? 20 : 0;
-        return new int[] {clamp255(base[0] + wave / 2), clamp255(base[1] + wave + crest / 2 + sparkle),
-                clamp255(base[2] + wave / 2 + crest), 219};
+        int wave = Math.round(waterWave(px, py, animPhase) * 1.8f);
+        return new int[] {clamp255(base[0] + wave / 2), clamp255(base[1] + wave),
+                clamp255(base[2] + wave / 2), 219};
     }
 
     /** Sheet lava base + slow hot-spot churn. */

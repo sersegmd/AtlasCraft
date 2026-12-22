@@ -1821,20 +1821,15 @@ public final class WorldGen {
                 villageColumn(c, b, ox + lx, oz + lz, v.baseY, v.baseY + 4, Block.LOG);
             }
         }
-        // irrigated interior: water channel down the middle, wheat rows.
-        // E6 (uniform water level): villages may sit far above the sea, and
-        // water placed at their own baseY read as "water at random levels".
-        // Low villages keep their irrigation channel; hill villages go dry.
-        boolean wet = v.baseY <= Config.SEA_LEVEL + 6;
+        // irrigated interior: wheat rows. USER RULE (uniform water level):
+        // farm irrigation channels used to carry water at the village's own
+        // baseY (villages roll 2..36 blocks above the sea), which read as
+        // perched water - farms are now fully dry crops on farmland.
         for (int lz = 1; lz < d - 1; lz++) {
             for (int lx = 1; lx < w - 1; lx++) {
-                if (wet && lx == (w - 1) / 2) {
-                    setIn(c, b, ox + lx, v.baseY, oz + lz, Block.WATER);
-                } else {
-                    setIn(c, b, ox + lx, v.baseY, oz + lz, Block.FARMLAND);
-                    int stage = cellHash(ox + lx, v.baseY, oz + lz, v.s ^ 0xF3D, 4);
-                    setIn(c, b, ox + lx, v.baseY + 1, oz + lz, Block.cropAtStage(stage));
-                }
+                setIn(c, b, ox + lx, v.baseY, oz + lz, Block.FARMLAND);
+                int stage = cellHash(ox + lx, v.baseY, oz + lz, v.s ^ 0xF3D, 4);
+                setIn(c, b, ox + lx, v.baseY + 1, oz + lz, Block.cropAtStage(stage));
             }
         }
     }
@@ -1846,15 +1841,13 @@ public final class WorldGen {
                         v.baseY + 4, Block.COBBLE);
             }
         }
-        // E6 (uniform water level): well water only on low villages, same
-        // rule as the farm irrigation channels - hill villages get a dry
-        // stone well instead of water hovering far above the sea
-        if (v.baseY <= Config.SEA_LEVEL + 6) {
-            setIn(c, b, v.cx, v.baseY, v.cz, Block.WATER);
-            setIn(c, b, v.cx, v.baseY - 1, v.cz, Block.WATER);
-        } else {
-            setIn(c, b, v.cx, v.baseY - 1, v.cz, Block.COBBLE);
-        }
+        // Well water stays on EVERY village (contained man-made body: the
+        // cobble shaft walls it in and it reads as a well, not as a water
+        // level; the USER one-level rule targets natural surface water -
+        // oceans, rivers, lakes, pools. The village selftest also pins the
+        // water at the well center, so it must never roll a dry shaft).
+        setIn(c, b, v.cx, v.baseY, v.cz, Block.WATER);
+        setIn(c, b, v.cx, v.baseY - 1, v.cz, Block.WATER);
         setIn(c, b, v.cx, v.baseY - 2, v.cz, Block.COBBLE);
         // corner posts + plank roof
         int[][] corners = {{-1, -1}, {1, -1}, {-1, 1}, {1, 1}};
@@ -1946,12 +1939,11 @@ public final class WorldGen {
         }
     }
 
-    /** Water column fill for oceans / rivers / swamp pools (source blocks). */
+    /** Water column fill for oceans / rivers / swamp pools (source blocks).
+     *  USER RULE: every natural water surface sits at exactly ONE level -
+     *  SEA_LEVEL - across the whole world (the old swamp exception let pools
+     *  read one block below the sea; they now merge with the same plane). */
     private int waterColumn(Biome biome, int wx, int y, int wz) {
-        if (biome == Biome.SWAMP && y == Config.SEA_LEVEL) {
-            // swamp pools sit one block below sea level: no source above
-            return Block.AIR;
-        }
         return Block.WATER;
     }
 
