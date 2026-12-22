@@ -90,7 +90,16 @@ public final class Particles {
 
     private final Random rng = new Random();
 
+    /**
+     * The live particle system (Game constructs exactly one). Simulation
+     * code that runs without a path into Game.java (e.g. broken minecarts)
+     * can spawn effects through this static handle; null-safe consumers
+     * must check it before use.
+     */
+    public static Particles active;
+
     public Particles() {
+        active = this;
         shader = new Shader(VS, FS);
         vao = GL30.glGenVertexArrays();
         vbo = GL15.glGenBuffers();

@@ -56,7 +56,7 @@ One runnable JAR, zero dependencies to install.
   counts
 
 ### Voxel engine & chunk management
-- 16 x 96 x 16 chunks streamed around the player with a **background
+- 16 x 356 x 16 chunks streamed around the player with a **background
   generation thread** (terrain + lighting + meshing run off the main
   thread; the GPU upload happens on the render thread)
 - **Greedy meshing**: coplanar faces of equal lighting merge into large
@@ -211,7 +211,7 @@ tests and automation).
 | `--name X`      | Your player name in multiplayer                          |
 | `--port P`      | Host port (default 25565)                                |
 | `--scene`       | Build the visual test scene (every block, lighting cases, water pool) east of spawn |
-| `--selftest`    | Run 28 engine self-tests and exit                        |
+| `--selftest`    | Run the full engine self-test suite (800+ checks) and exit    |
 
 ## Chat commands
 

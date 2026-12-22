@@ -12,6 +12,14 @@ import java.nio.FloatBuffer;
 import java.util.HashMap;
 import java.util.Map;
 
+import com.mineclone.entity.Boat;
+import com.mineclone.entity.Minecart;
+import com.mineclone.entity.Mob;
+import com.mineclone.entity.PillagerBolt;
+import com.mineclone.entity.SnowballEntity;
+import com.mineclone.entity.WitherSkullEntity;
+import com.mineclone.world.MobSpawns;
+
 import static com.mineclone.render.TextureAtlas.T_MOB_BOGGED_BODY;
 import static com.mineclone.render.TextureAtlas.T_MOB_BOGGED_FACE;
 import static com.mineclone.render.TextureAtlas.T_MOB_BOGGED_HEAD;
@@ -61,6 +69,9 @@ import static com.mineclone.render.TextureAtlas.T_MOB_ZOMBIE_FACE;
 import static com.mineclone.render.TextureAtlas.T_MOB_ZOMBIE_HEAD;
 import static com.mineclone.render.TextureAtlas.T_MOB_ZOMBIE_PANTS;
 import static com.mineclone.render.TextureAtlas.T_MOB_ZOMBIE_SHIRT;
+import static com.mineclone.render.TextureAtlas.T_MOB_CREEPER;
+import static com.mineclone.render.TextureAtlas.T_MOB_CREEPER_FACE;
+import static com.mineclone.render.TextureAtlas.T_MINECART;
 
 /**
  * Textured mob renderer: every mob part is a box whose six faces sample
@@ -137,6 +148,15 @@ public final class MobRenderer {
     /** Flash tint for the following draws (red damage / white fuse / fire). */
     private float flashR = 1.0f, flashG = 0.15f, flashB = 0.1f;
 
+    // ---- frame state (26.2: minecarts + charged-creeper glow) -----------------
+    /** Camera/projection captured by begin() so this renderer can draw its
+     *  own extra passes (minecarts) in end(), where Game has no call site. */
+    private final Matrix4f framePv = new Matrix4f();
+    private boolean frameValid = false;
+    /** Brightest mob brightness seen this frame - rough local ambient used
+     *  for entities Game never passes a light sample for (minecarts). */
+    private float frameBright = 0f;
+
     public MobRenderer(TextureAtlas atlas) {
         this.atlas = atlas;
         shader = new Shader(VS, FS);
@@ -156,6 +176,9 @@ public final class MobRenderer {
         GL11.glEnable(GL11.GL_CULL_FACE);
         GL11.glCullFace(GL11.GL_BACK);
         GL11.glFrontFace(GL11.GL_CCW);
+        framePv.set(pv);
+        frameValid = true;
+        frameBright = 0f;
         shader.use();
         shader.setMat4("uPV", pv);
         shader.set("uCam", camX, camY, camZ);
@@ -190,6 +213,52 @@ public final class MobRenderer {
              .translate((float) ox, (float) oy, (float) oz)
              .scale((float) sx, (float) sy, (float) sz);
         draw(pv, tiles, brightness, flash);
+        if (brightness > frameBright) frameBright = brightness;
+        // 26.2: the creeper BODY box (all six faces the creeper skin tile)
+        // is the anchor for the charged-creeper aura outline - a blue shell
+        // drawn with front-face culling so only the silhouette ring shows.
+        if (tiles[0] == T_MOB_CREEPER && tiles[4] == T_MOB_CREEPER
+                && tiles[5] == T_MOB_CREEPER) {
+            drawChargedCreeperAura(pv, x, y, z, yaw);
+        }
+    }
+
+    /**
+     * Draws the charged-creeper blue glow outline around the mob at
+     * (x, y, z) when a CHARGED creeper is standing there. The aura is a
+     * slightly oversized box rendered with FRONT-face culling, so its inner
+     * back faces only appear around the mob's silhouette (an outline, not a
+     * solid shell), tinted electric blue via the flash uniform. Game.java's
+     * drawMob has no charged branch, so the renderer resolves charged-ness
+     * itself from the mob registry by position.
+     */
+    private void drawChargedCreeperAura(Matrix4f pv, double x, double y, double z, float yaw) {
+        Mob charged = null;
+        Mob.pruneLive();
+        java.util.List<Mob> live = Mob.LIVE;
+        synchronized (live) {
+            for (Mob m : live) {
+                if (m.dead || m.dying || m.type != Mob.Type.CREEPER || !m.isCharged()) continue;
+                if (Math.abs(m.x - x) < 0.35 && Math.abs(m.z - z) < 0.35
+                        && Math.abs(m.y - y) < 1.0) {
+                    charged = m;
+                    break;
+                }
+            }
+        }
+        if (charged == null) return;
+        // blue shell around the whole creeper (feet 0 .. head 1.7)
+        float savR = flashR, savG = flashG, savB = flashB;
+        flashR = 0.25f; flashG = 0.55f; flashB = 1.0f;
+        GL11.glCullFace(GL11.GL_FRONT);
+        model.translation((float) x, (float) y, (float) z)
+             .rotateY(yaw)
+             .translate(0, 0.9f, 0)
+             .scale(0.78f, 1.95f, 0.6f);
+        draw(pv, new int[] {T_MOB_CREEPER, T_MOB_CREEPER, T_MOB_CREEPER,
+                T_MOB_CREEPER, T_MOB_CREEPER, T_MOB_CREEPER}, 1f, 1f);
+        GL11.glCullFace(GL11.GL_BACK);
+        flashR = savR; flashG = savG; flashB = savB;
     }
 
     /**
@@ -211,6 +280,7 @@ public final class MobRenderer {
              .translate(0, -(float) sy / 2f, 0)
              .scale((float) sx, (float) sy, (float) sz);
         draw(pv, tiles, brightness, flash);
+        if (brightness > frameBright) frameBright = brightness;
     }
 
     private void draw(Matrix4f pv, int[] tiles, float brightness, float flash) {
@@ -229,8 +299,62 @@ public final class MobRenderer {
     }
 
     public void end() {
+        drawMinecarts();       // 26.2: Game has no cart draw call - drawn here
+        drawBoats();           // R3-A: boats ticked by MobSpawns, drawn here
+        drawProjectiles();     // R3-A: snowballs / wither skulls / pillager bolts
+        drawLeadLines();       // R3-A: lead rope segments (LEAD item)
         GL11.glDisable(GL11.GL_CULL_FACE);
         GL30.glBindVertexArray(0);
+        frameValid = false;
+    }
+
+    /**
+     * Draws every live minecart (Game keeps its cart list private and never
+     * renders it, so this renderer draws them from the cart registry in the
+     * end-of-frame pass): dark cart box textured with the T_MINECART tile
+     * plus two dark wheel pairs, facing along the cart's travel direction.
+     */
+    private void drawMinecarts() {
+        if (!frameValid) return;
+        java.util.List<Minecart> live = Minecart.LIVE;
+        if (live.isEmpty()) return;
+        float bright = Math.max(0.35f, Math.min(1f, frameBright > 0 ? frameBright : 0.85f));
+        int[] cartTiles = {T_MINECART, T_MINECART, T_MINECART,
+                T_MINECART, T_MINECART, T_MINECART};
+        Sheet chestSheet = sheet("/assets/mc26/entity/chest/normal.png");
+        int[] furnaceTiles = {TextureAtlas.T_FURNACE_SIDE, TextureAtlas.T_FURNACE_SIDE,
+                TextureAtlas.T_FURNACE_SIDE, TextureAtlas.T_FURNACE_SIDE,
+                TextureAtlas.T_FURNACE_FRONT, TextureAtlas.T_FURNACE_SIDE};
+        synchronized (live) {
+            for (Minecart c : live) {
+                if (c.dead) continue;
+                float yaw = c.renderYaw();
+                // body: open-topped box, feet at the cart position
+                drawBox(framePv, c.x, c.y, c.z, yaw,
+                        0, 0.30, 0, 0.94, 0.40, 0.62, cartTiles, bright, 0);
+                // floor plate (slightly darker: lower shade via brightness)
+                drawBox(framePv, c.x, c.y, c.z, yaw,
+                        0, 0.11, 0, 0.86, 0.08, 0.54, cartTiles, bright * 0.6f, 0);
+                // two wheel pairs, dark, at the four bottom corners
+                for (int sxs = -1; sxs <= 1; sxs += 2) {
+                    for (int szs = -1; szs <= 1; szs += 2) {
+                        drawBox(framePv, c.x, c.y, c.z, yaw,
+                                sxs * 0.33, 0.09, szs * 0.24,
+                                0.09, 0.18, 0.09, cartTiles, bright * 0.45f, 0);
+                    }
+                }
+                // R3-A variant overlays: chest crate (real chest sheet) or
+                // furnace block (real atlas tiles) riding in the cart
+                if (c.variant == 1) {
+                    float[] rect = {8f / 64f, 8f / 64f, 24f / 64f, 24f / 64f};
+                    drawSheetBox(framePv, chestSheet, sixOf(rect), c.x, c.y, c.z, yaw,
+                            0, 0.74, 0, 0.62, 0.5, 0.6, bright, 0);
+                } else if (c.variant == 2) {
+                    drawBox(framePv, c.x, c.y, c.z, yaw,
+                            0, 0.72, 0, 0.6, 0.46, 0.58, furnaceTiles, bright, 0);
+                }
+            }
+        }
     }
 
     // ---- Mob variant tile mapping (26.1 entity sheets) --------------------------
@@ -314,12 +438,1155 @@ public final class MobRenderer {
         return table.getOrDefault(faceTile, faceTile);
     }
 
+    // ========================================================================
+    // ---- R3-A: real-vanilla-sheet rendering --------------------------------
+    // ========================================================================
+    //  Every appended mob / boat / projectile samples a REAL vanilla entity
+    //  PNG (STB-loaded from resources/assets/mc26/entity/...) through the
+    //  classic box-UV layout: for a part of pixel size (W,H,D) at offset
+    //  (u,v) the six faces sample the standard wrap map. Parts are box
+    //  approximations of the vanilla models with vanilla proportions, so a
+    //  horse reads as a horse, a pillager as an illager, etc.
+
+    /** A loaded vanilla entity sheet (GL texture + pixel dims). */
+    public static final class Sheet {
+        public final SpriteTexture tex;
+        public final int w, h;
+        Sheet(SpriteTexture tex) {
+            this.tex = tex;
+            this.w = tex.width;
+            this.h = tex.height;
+        }
+    }
+
+    private static final Map<String, Sheet> SHEETS = new HashMap<>();
+
+    /** Loads (and caches) a vanilla entity sheet; null when missing. */
+    public static Sheet sheet(String resPath) {
+        Sheet s = SHEETS.get(resPath);
+        if (s != null) return s;
+        SpriteTexture tex = SpriteTexture.get(resPath);
+        if (tex == null) return null;
+        s = new Sheet(tex);
+        SHEETS.put(resPath, s);
+        return s;
+    }
+
+    /**
+     * Vanilla box-UV map: pixel rect set {top, bottom, +X, -X, front(-Z),
+     * back(+Z)} for a part of pixel size (pw, ph, pd) at sheet offset
+     * (u, v). Rects are clamped to the sheet bounds.
+     */
+    public static float[][] vanillaUV(Sheet sh, int u, int v, int pw, int ph, int pd) {
+        float W = sh.w, H = sh.h;
+        int[][] px = {
+                {u + pd, v, pw, pd},             // top
+                {u + pd + pw, v, pw, pd},        // bottom
+                {u + pd + pw, v + pd, pd, ph},   // +X
+                {u, v + pd, pd, ph},             // -X
+                {u + pd, v + pd, pw, ph},        // front (-Z): the face
+                {u + pd + pw + pd, v + pd, pw, ph}, // back (+Z)
+        };
+        float[][] out = new float[6][4];
+        for (int i = 0; i < 6; i++) {
+            int x0 = Math.max(0, Math.min(px[i][0], sh.w - 1));
+            int y0 = Math.max(0, Math.min(px[i][1], sh.h - 1));
+            int x1 = Math.max(x0 + 1, Math.min(px[i][0] + px[i][2], sh.w));
+            int y1 = Math.max(y0 + 1, Math.min(px[i][1] + px[i][3], sh.h));
+            out[i][0] = x0 / W;
+            out[i][1] = y0 / H;
+            out[i][2] = x1 / W;
+            out[i][3] = y1 / H;
+        }
+        return out;
+    }
+
+    /** Convenience: the same rect for all six faces (whole-texture samplers). */
+    private static float[][] sixOf(float[] rect) {
+        float[][] out = new float[6][4];
+        for (int i = 0; i < 6; i++) out[i] = rect;
+        return out;
+    }
+
+    /** Map with a single rect for the whole sheet (0,0)-(w,h). */
+    private static float[][] wholeSheet(Sheet sh) {
+        return sixOf(new float[] {0f, 0f, 1f, 1f});
+    }
+
+    private final Map<String, Mesh> sheetMeshes = new HashMap<>();
+
+    /** Draws one box textured with explicit per-face rects of a sheet. */
+    public void drawSheetBox(Matrix4f pv, Sheet sh, float[][] rects,
+                             double x, double y, double z, float yaw,
+                             double ox, double oy, double oz,
+                             double sx, double sy, double sz,
+                             float brightness, float flash) {
+        if (sh == null) return;
+        model.translation((float) x, (float) y, (float) z)
+                .rotateY(yaw)
+                .rotateZ(roll)
+                .translate((float) ox, (float) oy, (float) oz)
+                .scale((float) sx, (float) sy, (float) sz);
+        drawSheet(pv, sh, rects, brightness, flash);
+        if (brightness > frameBright) frameBright = brightness;
+    }
+
+    /** Limb variant: pivots at (ox, oy, oz) and swings around the local X
+     *  axis (legs/arms), mirroring {@link #drawLimb}. */
+    public void drawSheetBox(Matrix4f pv, Sheet sh, float[][] rects,
+                             double x, double y, double z, float yaw,
+                             double ox, double pivotY, double oz,
+                             double sx, double sy, double sz,
+                             float swing, float brightness, float flash) {
+        if (sh == null) return;
+        model.translation((float) x, (float) y, (float) z)
+                .rotateY(yaw)
+                .rotateZ(roll)
+                .translate((float) ox, (float) pivotY, (float) oz)
+                .rotateX(swing)
+                .translate(0, -(float) sy / 2f, 0)
+                .scale((float) sx, (float) sy, (float) sz);
+        drawSheet(pv, sh, rects, brightness, flash);
+        if (brightness > frameBright) frameBright = brightness;
+    }
+
+    private void drawSheet(Matrix4f pv, Sheet sh, float[][] rects,
+                           float brightness, float flash) {
+        shader.use();
+        shader.setMat4("uPV", pv);
+        shader.setMat4("uModel", model);
+        shader.set("uBright", brightness);
+        shader.set("uFlash", flash);
+        shader.set("uFlashColor", flashR, flashG, flashB);
+        GL13.glActiveTexture(GL13.GL_TEXTURE0);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, sh.tex.id);
+        shader.set("uTex", 0);
+        Mesh m = meshForSheet(sh, rects);
+        GL30.glBindVertexArray(m.vao);
+        GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, m.verts);
+        GL30.glBindVertexArray(0);
+    }
+
+    /** Builds (and caches) the unit cube with per-face sheet UV rects. */
+    private Mesh meshForSheet(Sheet sh, float[][] rects) {
+        StringBuilder key = new StringBuilder(96).append(sh.tex.id);
+        for (float[] r : rects) {
+            key.append('|').append((int) (r[0] * 4096)).append(',')
+                    .append((int) (r[1] * 4096)).append(',')
+                    .append((int) (r[2] * 4096)).append(',')
+                    .append((int) (r[3] * 4096));
+        }
+        String k = key.toString();
+        Mesh cached = sheetMeshes.get(k);
+        if (cached != null) return cached;
+
+        // Same cube table as buildBoxMesh, with rect-derived UVs per face.
+        float[] shade = {1.0f, 0.5f, 0.6f, 0.6f, 0.8f, 0.8f};
+        float s = 0.5f;
+        float[][][] faces = {
+            {{-s, s, s}, {s, s, s}, {s, s, -s}, {-s, s, -s}},       // top
+            {{-s, -s, -s}, {s, -s, -s}, {s, -s, s}, {-s, -s, s}},   // bottom
+            {{s, -s, s}, {s, -s, -s}, {s, s, -s}, {s, s, s}},       // +X
+            {{-s, -s, -s}, {-s, -s, s}, {-s, s, s}, {-s, s, -s}},   // -X
+            {{s, -s, -s}, {-s, -s, -s}, {-s, s, -s}, {s, s, -s}},   // front (-Z)
+            {{-s, -s, s}, {s, -s, s}, {s, s, s}, {-s, s, s}},       // back (+Z)
+        };
+        int[][] uvOrder = {
+            {3, 2, 1, 0}, {0, 1, 2, 3}, {0, 1, 2, 3},
+            {0, 1, 2, 3}, {0, 1, 2, 3}, {0, 1, 2, 3},
+        };
+        float[] out = new float[6 * 6 * 6];
+        int i = 0;
+        for (int f = 0; f < 6; f++) {
+            float[] r = rects[f];
+            float u0 = r[0], v0 = r[1];
+            float du = Math.abs(r[2] - r[0]);
+            float dv = Math.abs(r[3] - r[1]);
+            float e = Math.max(du, dv) / 64f;
+            float[][] uv = {
+                {u0 + e,          v0 + e},
+                {u0 + du - e,     v0 + e},
+                {u0 + du - e,     v0 + dv - e},
+                {u0 + e,          v0 + dv - e},
+            };
+            int[] ord = uvOrder[f];
+            int[][] tri = {{0, 1, 2}, {0, 2, 3}};
+            for (int[] tr : tri) {
+                for (int kk : tr) {
+                    out[i++] = faces[f][kk][0];
+                    out[i++] = faces[f][kk][1];
+                    out[i++] = faces[f][kk][2];
+                    out[i++] = uv[ord[kk]][0];
+                    out[i++] = uv[ord[kk]][1];
+                    out[i++] = shade[f];
+                }
+            }
+        }
+        Mesh m = upload(out);
+        sheetMeshes.put(k, m);
+        return m;
+    }
+
+    // ---- R3-A mob part helpers -------------------------------------------------
+
+    /** First non-null sheet of the given paths (variant fallbacks). */
+    private static Sheet firstSheet(String... paths) {
+        for (String p : paths) {
+            Sheet s = sheet(p);
+            if (s != null) return s;
+        }
+        return null;
+    }
+
+    private static String horseSkin(int variant, boolean baby) {
+        String[] colors = {"brown", "white", "chestnut", "gray", "black",
+                "darkbrown", "creamy"};
+        int v = Math.floorMod(variant, colors.length);
+        return "/assets/mc26/entity/horse/horse_" + colors[v]
+                + (baby ? "_baby" : "") + ".png";
+    }
+
+    private static String catSkin(int variant, boolean baby) {
+        String[] coats = {"tabby", "black", "british_shorthair", "calico",
+                "persian", "ragdoll", "red", "siamese", "white", "jellie"};
+        int v = Math.floorMod(variant, coats.length);
+        return "/assets/mc26/entity/cat/cat_" + coats[v]
+                + (baby ? "_baby" : "") + ".png";
+    }
+
+    private static String llamaSkin(int variant, boolean baby) {
+        String[] coats = {"creamy", "brown", "gray", "white"};
+        int v = Math.floorMod(variant, coats.length);
+        return "/assets/mc26/entity/llama/llama_" + coats[v]
+                + (baby ? "_baby" : "") + ".png";
+    }
+
+    private static String axolotlSkin(int variant, boolean baby) {
+        String[] coats = {"lucy", "wild", "gold", "cyan", "blue"};
+        int v = Math.floorMod(variant, coats.length);
+        return "/assets/mc26/entity/axolotl/axolotl_" + coats[v]
+                + (baby ? "_baby" : "") + ".png";
+    }
+
+    /** Stride swing for a leg pair. */
+    private static float legSwing(float swing, float amt, float scale) {
+        return (float) Math.sin(swing) * scale * amt;
+    }
+
+    /** Four diagonal-pair legs (quadruped helper). */
+    private void drawQuadLegs(Matrix4f pv, Sheet skin, float[][] legRects,
+                              double x, double y, double z, float yaw,
+                              float swing, float amt,
+                              double hipY, double front, double back,
+                              double side, double lw, double ll,
+                              float bright, float flash) {
+        float sw = legSwing(swing, amt, 0.7f);
+        drawSheetBox(pv, skin, legRects, x, y, z, yaw, -side, hipY, front,
+                lw, ll, lw, sw, bright, flash);
+        drawSheetBox(pv, skin, legRects, x, y, z, yaw, side, hipY, front,
+                lw, ll, lw, -sw, bright, flash);
+        drawSheetBox(pv, skin, legRects, x, y, z, yaw, -side, hipY, back,
+                lw, ll, lw, -sw, bright, flash);
+        drawSheetBox(pv, skin, legRects, x, y, z, yaw, side, hipY, back,
+                lw, ll, lw, sw, bright, flash);
+    }
+
+    /**
+     * Draws one of the R3-A mobs (types HORSE..WITHER) from REAL vanilla
+     * entity sheets. Called from Game.drawMob's R3 dispatch branch.
+     */
+    public void drawR3Mob(Matrix4f pv, Mob m,
+                          double x, double y, double z, float yaw,
+                          float bright, float flash, float swing, float amt) {
+        boolean baby = m != null && m.baby;
+        Mob.Type t = m.type;
+        int netHash = (int) (Math.abs(m.netId) % 97);
+        float savedRoll = roll;
+
+        switch (t) {
+            // ---- HORSE: body + neck + head + 4 legs, saddle/armor overlays ----
+            case HORSE: {
+                // alpha 0.2.6 rebuild: REAL vanilla 26.x AbstractEquineModel
+                // layout (horse.png 64x64): body(0,32) 10x10x22,
+                // head(0,13) 6x5x7, mouth(0,25) 4x5x5, legs(48,21) 4x11x4,
+                // mane(56,36) 2x16x2, tail(42,36) 3x14x4, ears(19,16) 2x3x1.
+                // The old guess-rects sampled transparent pixels (invisible
+                // neck = "horse without head").
+                Sheet skin = firstSheet(horseSkin(m.horseVariant < 0 ? netHash : m.horseVariant, baby));
+                if (skin == null) break;
+                float[][] bodyR = vanillaUV(skin, 0, 32, 10, 10, 22);
+                float[][] headR = vanillaUV(skin, 0, 13, 6, 5, 7);
+                float[][] mouthR = vanillaUV(skin, 0, 25, 4, 5, 5);
+                float[][] legR = vanillaUV(skin, 48, 21, 4, 11, 4);
+                float[][] maneR = vanillaUV(skin, 56, 36, 2, 16, 2);
+                float[][] tailR = vanillaUV(skin, 42, 36, 3, 14, 4);
+                float[][] earR = vanillaUV(skin, 19, 16, 2, 3, 1);
+                float sw = legSwing(swing, amt, 0.7f);
+                // legs first (behind the body): hip 0.72, length 0.70
+                drawQuadLegs(pv, skin, legR, x, y, z, yaw, swing, amt,
+                        0.72, 0.42, -0.42, 0.25, 0.25, 0.70, bright, flash);
+                // body: 0.625w x 0.625h x 1.375l, bottom y ~0.71
+                drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
+                        0, 1.02, -0.05, 0.625, 0.625, 1.375, bright, flash);
+                // tail: angled back limb from the rear top
+                drawSheetBox(pv, skin, tailR, x, y, z, yaw,
+                        0, 1.30, 0.62, 0.19, 0.85, 0.25, -1.1f, bright, flash);
+                // mane strip along the top rear of the neck
+                drawSheetBox(pv, skin, maneR, x, y, z, yaw,
+                        0, 1.42, -0.35, 0.3, 0.55, 0.22, bright, flash);
+                // neck: angled limb leaning forward (~55 deg) from body front
+                drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
+                        0, 1.32, -0.52, 0.36, 0.6, 0.36, -1.0f, bright, flash);
+                // head: 0.375 x 0.3125 x 0.4375 attached to the neck top
+                drawSheetBox(pv, skin, headR, x, y, z, yaw,
+                        0, 1.55, -0.86, 0.38, 0.32, 0.46, bright, flash);
+                // upper mouth / muzzle under the head front
+                drawSheetBox(pv, skin, mouthR, x, y, z, yaw,
+                        0, 1.44, -1.08, 0.25, 0.31, 0.31, bright, flash);
+                // ears
+                drawSheetBox(pv, skin, earR, x, y, z, yaw,
+                        -0.08, 1.76, -0.78, 0.13, 0.19, 0.06, bright, flash);
+                drawSheetBox(pv, skin, earR, x, y, z, yaw,
+                        0.08, 1.76, -0.78, 0.13, 0.19, 0.06, bright, flash);
+                // saddle overlay (real equipment sheet)
+                if (m.saddled) {
+                    Sheet sad = sheet("/assets/mc26/entity/equipment/horse_saddle/saddle.png");
+                    if (sad != null) {
+                        drawSheetBox(pv, sad, vanillaUV(sad, 28, 0, 10, 10, 16),
+                                x, y, z, yaw, 0, 1.36, 0.1,
+                                0.55, 0.16, 0.85, bright, 0);
+                    }
+                }
+                // armor overlay by tier
+                if (m.armorTier > 0) {
+                    String[] armorPaths = {null,
+                            "/assets/mc26/entity/equipment/horse_body/iron.png",
+                            "/assets/mc26/entity/equipment/horse_body/gold.png",
+                            "/assets/mc26/entity/equipment/horse_body/diamond.png"};
+                    Sheet arm = m.armorTier < armorPaths.length
+                            && armorPaths[m.armorTier] != null
+                            ? sheet(armorPaths[m.armorTier]) : null;
+                    if (arm != null) {
+                        drawSheetBox(pv, arm, vanillaUV(arm, 28, 18, 10, 14, 20),
+                                x, y, z, yaw, 0, 1.02, -0.02,
+                                0.66, 0.66, 1.42, bright, 0);
+                    }
+                }
+                break;
+            }
+
+            // ---- CAMEL: tall legs, hump, long neck ------------------------
+            case CAMEL: {
+                // alpha 0.2.6 rebuild: REAL vanilla 26.x AdultCamelModel
+                // (camel.png 128x128): body(0,25) 15x12x27, hump(74,0)
+                // 9x5x11, neck(21,0) 7x14x7, head(60,24) 7x8x19,
+                // muzzle(50,0) 5x5x6, legs 5x21x5 at (0,0)/(0,26)/(58,16)/(94,16).
+                Sheet skin = firstSheet("/assets/mc26/entity/camel/camel.png",
+                        "/assets/mc26/entity/camel/camel_baby.png");
+                if (skin == null) break;
+                float[][] bodyR = vanillaUV(skin, 0, 25, 15, 12, 27);
+                float[][] humpR = vanillaUV(skin, 74, 0, 9, 5, 11);
+                float[][] neckR = vanillaUV(skin, 21, 0, 7, 14, 7);
+                float[][] headR = vanillaUV(skin, 60, 24, 7, 8, 19);
+                float[][] muzzleR = vanillaUV(skin, 50, 0, 5, 5, 6);
+                float[][] legFrontR = vanillaUV(skin, 0, 0, 5, 21, 5);
+                float[][] legFrontR2 = vanillaUV(skin, 0, 26, 5, 21, 5);
+                float[][] legHindR = vanillaUV(skin, 58, 16, 5, 21, 5);
+                float[][] legHindR2 = vanillaUV(skin, 94, 16, 5, 21, 5);
+                float sw = legSwing(swing, amt, 0.6f);
+                // long legs (5x21x5 px), feet on the ground
+                drawSheetBox(pv, skin, legHindR, x, y, z, yaw,
+                        -0.31, 1.31, 0.53, 0.3125, 1.3125, 0.3125, sw, bright, flash);
+                drawSheetBox(pv, skin, legHindR2, x, y, z, yaw,
+                        0.31, 1.31, 0.53, 0.3125, 1.3125, 0.3125, -sw, bright, flash);
+                drawSheetBox(pv, skin, legFrontR, x, y, z, yaw,
+                        -0.31, 1.31, -0.59, 0.3125, 1.3125, 0.3125, -sw, bright, flash);
+                drawSheetBox(pv, skin, legFrontR2, x, y, z, yaw,
+                        0.31, 1.31, -0.59, 0.3125, 1.3125, 0.3125, sw, bright, flash);
+                // big body: 0.94w x 0.75h x 1.69l
+                drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
+                        0, 1.68, -0.03, 0.9375, 0.75, 1.6875, bright, flash);
+                // hump on top, toward the back
+                drawSheetBox(pv, skin, humpR, x, y, z, yaw,
+                        0, 2.18, -0.28, 0.5625, 0.3125, 0.6875, bright, flash);
+                // tall neck at the front
+                drawSheetBox(pv, skin, neckR, x, y, z, yaw,
+                        0, 2.02, -0.72, 0.4375, 0.875, 0.4375, bright, flash);
+                // long head (7x8x19) lying forward on the neck top
+                drawSheetBox(pv, skin, headR, x, y, z, yaw,
+                        0, 2.55, -1.02, 0.4375, 0.5, 1.1875, bright, flash);
+                // muzzle tip
+                drawSheetBox(pv, skin, muzzleR, x, y, z, yaw,
+                        0, 2.50, -1.55, 0.3125, 0.3125, 0.375, bright, flash);
+                // ears
+                drawSheetBox(pv, skin, vanillaUV(skin, 45, 0, 3, 1, 2), x, y, z, yaw,
+                        -0.16, 2.86, -0.60, 0.19, 0.07, 0.125, bright, flash);
+                drawSheetBox(pv, skin, vanillaUV(skin, 67, 0, 3, 1, 2), x, y, z, yaw,
+                        0.16, 2.86, -0.60, 0.19, 0.07, 0.125, bright, flash);
+                break;
+            }
+
+            // ---- LLAMA: compact body, long ears, chest --------------------
+            case LLAMA: {
+                // alpha 0.2.6 rebuild: REAL vanilla 26.x LlamaModel
+                // (llama_*.png 128x64): head(0,0) 4x4x9 + neck(0,14) 8x18x6
+                // + ears(17,0) 3x3x2, body(29,0) 12x18x10 (rotated flat),
+                // legs(29,29) 4x14x4.
+                Sheet skin = firstSheet(llamaSkin(m.llamaVariant < 0 ? netHash : m.llamaVariant, baby));
+                if (skin == null) break;
+                float[][] headR = vanillaUV(skin, 0, 0, 4, 4, 9);
+                float[][] neckR = vanillaUV(skin, 0, 14, 8, 18, 6);
+                float[][] earR = vanillaUV(skin, 17, 0, 3, 3, 2);
+                float[][] bodyR = vanillaUV(skin, 29, 0, 12, 18, 10);
+                float[][] legR = vanillaUV(skin, 29, 29, 4, 14, 4);
+                float sw = legSwing(swing, amt, 0.6f);
+                drawSheetBox(pv, skin, legR, x, y, z, yaw,
+                        -0.22, 0.875, 0.375, 0.25, 0.875, 0.25, sw, bright, flash);
+                drawSheetBox(pv, skin, legR, x, y, z, yaw,
+                        0.22, 0.875, 0.375, 0.25, 0.875, 0.25, -sw, bright, flash);
+                drawSheetBox(pv, skin, legR, x, y, z, yaw,
+                        -0.22, 0.875, -0.31, 0.25, 0.875, 0.25, -sw, bright, flash);
+                drawSheetBox(pv, skin, legR, x, y, z, yaw,
+                        0.22, 0.875, -0.31, 0.25, 0.875, 0.25, sw, bright, flash);
+                drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
+                        0, 1.06, 0.05, 0.75, 0.62, 1.125, bright, flash);
+                // long upright neck + small head on top
+                drawSheetBox(pv, skin, neckR, x, y, z, yaw,
+                        0, 1.60, -0.44, 0.5, 1.125, 0.375, bright, flash);
+                drawSheetBox(pv, skin, headR, x, y, z, yaw,
+                        0, 2.02, -0.72, 0.25, 0.25, 0.5625, bright, flash);
+                // long llama ears
+                drawSheetBox(pv, skin, earR, x, y, z, yaw,
+                        -0.13, 2.20, -0.55, 0.19, 0.19, 0.125, bright, flash);
+                drawSheetBox(pv, skin, earR, x, y, z, yaw,
+                        0.13, 2.20, -0.55, 0.19, 0.19, 0.125, bright, flash);
+                break;
+            }
+
+            // ---- CAT: small pet + collar ----------------------------------
+            case CAT: {
+                Sheet skin = firstSheet(catSkin(m.catVariant < 0 ? netHash : m.catVariant, baby),
+                        "/assets/mc26/entity/cat/cat_tabby.png");
+                if (skin == null) break;
+                float[][] bodyR = vanillaUV(skin, 0, 14, 6, 10, 12);
+                float[][] headR = vanillaUV(skin, 0, 0, 8, 6, 7);
+                float[][] legR = vanillaUV(skin, 30, 14, 4, 6, 4);
+                float[][] tailR = vanillaUV(skin, 0, 32, 3, 12, 3);
+                float base = m.sitting ? 0.34f : 0.42f;
+                drawQuadLegs(pv, skin, legR, x, y, z, yaw, m.sitting ? 0 : swing, amt,
+                        base, 0.18, -0.16, 0.14, 0.12, base, bright, flash);
+                drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
+                        0, base + 0.22, 0.04, 0.36, 0.32, 0.72, bright, flash);
+                drawSheetBox(pv, skin, headR, x, y, z, yaw,
+                        0, base + 0.42, -0.42, 0.42, 0.34, 0.4, bright, flash);
+                // ears
+                drawSheetBox(pv, skin, headR, x, y, z, yaw,
+                        -0.12, base + 0.62, -0.4, 0.09, 0.12, 0.09, bright, flash);
+                drawSheetBox(pv, skin, headR, x, y, z, yaw,
+                        0.12, base + 0.62, -0.4, 0.09, 0.12, 0.09, bright, flash);
+                // tail (sways)
+                drawSheetBox(pv, skin, tailR, x, y, z, yaw,
+                        0, base + 0.3, 0.48, 0.1, 0.1, 0.5, bright, flash);
+                // collar (real overlay sheet) when tamed
+                if (m.tamed) {
+                    Sheet col = sheet("/assets/mc26/entity/cat/cat_collar.png");
+                    if (col != null) {
+                        drawSheetBox(pv, col, wholeSheet(col),
+                                x, y, z, yaw, 0, base + 0.3, -0.3,
+                                0.38, 0.1, 0.36, bright, 0);
+                    }
+                }
+                break;
+            }
+
+            // ---- BEE: fuzzy body, wings, nectar/angry skins ---------------
+            case BEE: {
+                // alpha 0.2.6 rebuild: real vanilla BeeModel layout
+                // (bee.png 64x64): body(0,0) 10x10x10, wings(2,15) 9x1x5,
+                // stinger(0,20). The old build sampled wrong rects and read
+                // as a shapeless blob.
+                String base = "/assets/mc26/entity/bee/"
+                        + (m.angry ? "bee_angry" : "bee")
+                        + (m.carryingNectar ? "_nectar" : "")
+                        + (baby ? "_baby" : "") + ".png";
+                Sheet skin = firstSheet(base, "/assets/mc26/entity/bee/bee.png");
+                if (skin == null) break;
+                // real 26.x AdultBeeModel: body(0,0) 7x7x10,
+                // wings(0,18) 9x6 flat plates, stinger(26,7)
+                float[][] bodyR = vanillaUV(skin, 0, 0, 7, 7, 10);
+                float[][] wingR = vanillaUV(skin, 0, 18, 9, 6, 1);
+                float[][] stingR = vanillaUV(skin, 26, 7, 1, 1, 2);
+                float[][] antR = vanillaUV(skin, 2, 0, 1, 2, 3);
+                // fuzzy cube hovering (the mob AI keeps it airborne)
+                float bob = (float) Math.sin(m.age * 6.0) * 0.03f;
+                float by = 0.42f + bob;
+                drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
+                        0, by, 0, 0.4375, 0.4375, 0.625, bright, flash);
+                // stinger (tiny dark spike on the back top)
+                drawSheetBox(pv, skin, stingR, x, y, z, yaw,
+                        0, by + 0.16, 0.36, 0.06, 0.06, 0.12, bright, flash);
+                // antennae at the front top
+                drawSheetBox(pv, skin, antR, x, y, z, yaw,
+                        -0.10, by + 0.24, -0.20, 0.06, 0.12, 0.18, bright, flash);
+                drawSheetBox(pv, skin, antR, x, y, z, yaw,
+                        0.10, by + 0.24, -0.20, 0.06, 0.12, 0.18, bright, flash);
+                // three tiny leg slabs under the body
+                for (int lz = 0; lz < 3; lz++) {
+                    drawSheetBox(pv, skin, wingR, x, y, z, yaw,
+                            0, 0.20 + bob, -0.18 + lz * 0.18,
+                            0.44, 0.09, 0.02, bright, flash);
+                }
+                // fluttering wings on top, mirrored, fast flap
+                float flap = (float) Math.sin(m.age * 34.0) * 0.75f;
+                drawSheetBox(pv, skin, wingR, x, y, z, yaw,
+                        -0.36, by + 0.26, -0.03, 0.5625, 0.03, 0.375, flap, bright, flash);
+                drawSheetBox(pv, skin, wingR, x, y, z, yaw,
+                        0.36, by + 0.26, -0.03, 0.5625, 0.03, 0.375, -flap, bright, flash);
+                break;
+            }
+
+            // ---- DOLPHIN: elongated body + fins ---------------------------
+            case DOLPHIN: {
+                Sheet skin = firstSheet("/assets/mc26/entity/dolphin/dolphin.png",
+                        "/assets/mc26/entity/dolphin/dolphin_baby.png");
+                if (skin == null) break;
+                float[][] bodyR = vanillaUV(skin, 0, 0, 10, 8, 22);
+                float[][] finR = vanillaUV(skin, 40, 8, 8, 6, 6);
+                drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
+                        0, 0.32, 0.1, 0.5, 0.44, 1.35, bright, flash);
+                // snout
+                drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
+                        0, 0.28, -0.68, 0.18, 0.18, 0.35, bright, flash);
+                // dorsal + tail fins
+                drawSheetBox(pv, skin, finR, x, y, z, yaw,
+                        0, 0.62, 0.15, 0.1, 0.3, 0.35, bright, flash);
+                drawSheetBox(pv, skin, finR, x, y, z, yaw,
+                        0, 0.34, 0.85, 0.08, 0.28, 0.4, bright, flash);
+                // flippers
+                drawSheetBox(pv, skin, finR, x, y, z, yaw,
+                        -0.3, 0.24, -0.1, 0.1, 0.08, 0.4, bright, flash);
+                drawSheetBox(pv, skin, finR, x, y, z, yaw,
+                        0.3, 0.24, -0.1, 0.1, 0.08, 0.4, bright, flash);
+                break;
+            }
+
+            // ---- AXOLOTL: body + gill pairs + tail (flips when playing dead)
+            case AXOLOTL: {
+                Sheet skin = firstSheet(axolotlSkin(m.axolotlVariant < 0 ? netHash : m.axolotlVariant, baby));
+                if (skin == null) break;
+                if (m.playingDead) roll = (float) Math.PI * 0.9f;  // belly up
+                float[][] bodyR = vanillaUV(skin, 0, 0, 10, 8, 16);
+                float[][] headR = vanillaUV(skin, 0, 24, 8, 8, 8);
+                float[][] gillR = vanillaUV(skin, 0, 40, 4, 6, 4);
+                float[][] legR = vanillaUV(skin, 28, 8, 4, 4, 4);
+                drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
+                        0, 0.22, 0.1, 0.4, 0.32, 0.72, bright, flash);
+                drawSheetBox(pv, skin, headR, x, y, z, yaw,
+                        0, 0.26, -0.42, 0.34, 0.28, 0.3, bright, flash);
+                // three gill pairs
+                for (int i = 0; i < 3; i++) {
+                    float zo = -0.5f + i * 0.13f;
+                    drawSheetBox(pv, skin, gillR, x, y, z, yaw,
+                            -0.22, 0.3 + i * 0.03, zo, 0.07, 0.14, 0.07, bright, flash);
+                    drawSheetBox(pv, skin, gillR, x, y, z, yaw,
+                            0.22, 0.3 + i * 0.03, zo, 0.07, 0.14, 0.07, bright, flash);
+                }
+                // tail
+                drawSheetBox(pv, skin, gillR, x, y, z, yaw,
+                        0, 0.24, 0.55, 0.1, 0.14, 0.35, bright, flash);
+                // tiny legs
+                float sw = legSwing(swing, amt, 0.5f);
+                drawSheetBox(pv, skin, legR, x, y, z, yaw, -0.16, 0.12, 0.1,
+                        0.1, 0.14, 0.1, sw, bright, flash);
+                drawSheetBox(pv, skin, legR, x, y, z, yaw, 0.16, 0.12, 0.1,
+                        0.1, 0.14, 0.1, -sw, bright, flash);
+                drawSheetBox(pv, skin, legR, x, y, z, yaw, -0.16, 0.12, -0.2,
+                        0.1, 0.14, 0.1, -sw, bright, flash);
+                drawSheetBox(pv, skin, legR, x, y, z, yaw, 0.16, 0.12, -0.2,
+                        0.1, 0.14, 0.1, sw, bright, flash);
+                roll = savedRoll;
+                break;
+            }
+
+            // ---- IRON_GOLEM: big torso, long arms, stub legs ---------------
+            case IRON_GOLEM: {
+                Sheet skin = firstSheet("/assets/mc26/entity/iron_golem/iron_golem.png");
+                if (skin == null) break;
+                float[][] bodyR = vanillaUV(skin, 0, 40, 18, 24, 8);
+                float[][] headR = vanillaUV(skin, 0, 0, 16, 10, 10);
+                float[][] armR = vanillaUV(skin, 40, 40, 8, 26, 8);
+                float[][] legR = vanillaUV(skin, 64, 64, 8, 24, 8);
+                float sw = legSwing(swing, amt, 0.45f);
+                drawSheetBox(pv, skin, legR, x, y, z, yaw, -0.22, 0.95, 0,
+                        0.34, 0.95, 0.34, sw, bright, flash);
+                drawSheetBox(pv, skin, legR, x, y, z, yaw, 0.22, 0.95, 0,
+                        0.34, 0.95, 0.34, -sw, bright, flash);
+                drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
+                        0, 1.62, 0, 1.1, 1.3, 0.6, bright, flash);
+                // long hanging arms
+                drawSheetBox(pv, skin, armR, x, y, z, yaw, -0.82, 2.2, 0,
+                        0.42, 1.5, 0.42, bright, flash);
+                drawSheetBox(pv, skin, armR, x, y, z, yaw, 0.82, 2.2, 0,
+                        0.42, 1.5, 0.42, bright, flash);
+                drawSheetBox(pv, skin, headR, x, y, z, yaw,
+                        0, 2.5, 0, 0.85, 0.55, 0.55, bright, flash);
+                // crackiness overlay when damaged
+                if (m.hp < Mob.maxHp(Mob.Type.IRON_GOLEM) * 0.4) {
+                    Sheet crack = sheet("/assets/mc26/entity/iron_golem/iron_golem_crackiness_medium.png");
+                    if (crack != null) {
+                        drawSheetBox(pv, crack, vanillaUV(crack, 0, 0, 18, 24, 8),
+                                x, y, z, yaw, 0, 1.62, 0,
+                                1.14, 1.34, 0.64, bright, 0.25f);
+                    }
+                }
+                break;
+            }
+
+            // ---- SNOW_GOLEM: two snow blocks + pumpkin head ----------------
+            case SNOW_GOLEM: {
+                Sheet skin = firstSheet("/assets/mc26/entity/snow_golem/snow_golem.png");
+                if (skin == null) break;
+                float[][] bodyR = vanillaUV(skin, 0, 32, 12, 12, 16);
+                float[][] headR = vanillaUV(skin, 0, 0, 8, 8, 8);
+                float[][] stickR = vanillaUV(skin, 40, 16, 4, 12, 4);
+                drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
+                        0, 0.48, 0, 0.7, 0.7, 0.9, bright, flash);
+                drawSheetBox(pv, skin, headR, x, y, z, yaw,
+                        0, 1.32, 0, 0.5, 0.5, 0.5, bright, flash);
+                // stick arms
+                float sw = legSwing(swing, amt, 0.6f);
+                drawSheetBox(pv, skin, stickR, x, y, z, yaw, -0.45, 0.9, 0,
+                        0.1, 0.7, 0.1, sw, bright, flash);
+                drawSheetBox(pv, skin, stickR, x, y, z, yaw, 0.45, 0.9, 0,
+                        0.1, 0.7, 0.1, -sw, bright, flash);
+                break;
+            }
+
+            // ---- PILLAGER: illager proportions (real illager sheets) -------
+            case PILLAGER: {
+                Sheet skin = firstSheet(m.variant == 1
+                                ? "/assets/mc26/entity/illager/vindicator.png"
+                                : "/assets/mc26/entity/illager/pillager.png",
+                        "/assets/mc26/entity/illager/pillager.png");
+                if (skin == null) break;
+                float[][] headR = vanillaUV(skin, 0, 0, 8, 10, 8);
+                float[][] bodyR = vanillaUV(skin, 0, 19, 8, 12, 4);
+                float[][] armR = vanillaUV(skin, 40, 19, 4, 12, 4);
+                float[][] legR = vanillaUV(skin, 0, 35, 4, 12, 4);
+                float[][] leg2R = vanillaUV(skin, 16, 35, 4, 12, 4);
+                float sw = legSwing(swing, amt, 0.8f);
+                drawSheetBox(pv, skin, legR, x, y, z, yaw, -0.13, 0.86, 0,
+                        0.24, 0.86, 0.24, sw, bright, flash);
+                drawSheetBox(pv, skin, leg2R, x, y, z, yaw, 0.13, 0.86, 0,
+                        0.24, 0.86, 0.24, -sw, bright, flash);
+                drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
+                        0, 1.18, 0, 0.54, 0.78, 0.3, bright, flash);
+                // arms: pillager holds the crossbow low, vindicator raises the axe
+                float armBase = m.variant == 1 ? 1.1f : 0.35f;
+                float armSw = (float) Math.sin(swing + Math.PI) * 0.2f * amt;
+                drawSheetBox(pv, skin, armR, x, y, z, yaw, -0.35, 1.5, -0.02,
+                        0.2, 0.62, 0.2, armBase + armSw, bright, flash);
+                drawSheetBox(pv, skin, armR, x, y, z, yaw, 0.35, 1.5, -0.02,
+                        0.2, 0.62, 0.2, armBase - armSw, bright, flash);
+                drawSheetBox(pv, skin, headR, x, y, z, yaw,
+                        0, 1.68, 0, 0.5, 0.6, 0.5, bright, flash);
+                // unibrow+gray head band (real head top rect)
+                drawSheetBox(pv, skin, vanillaUV(skin, 32, 0, 10, 4, 4),
+                        x, y, z, yaw, 0, 1.99, 0, 0.52, 0.1, 0.52, bright, flash);
+                // captain: dark banner-ish sash box (flag on the back)
+                if (m.isCaptain) {
+                    drawSheetBox(pv, skin, vanillaUV(skin, 56, 19, 4, 12, 4),
+                            x, y, z, yaw, 0, 1.3, 0.2,
+                            0.1, 0.5, 0.08, bright, 0);
+                }
+                break;
+            }
+
+            // ---- WITHER: three heads + ribcage + spine ---------------------
+            case WITHER: {
+                Sheet skin = firstSheet("/assets/mc26/entity/wither/wither.png");
+                if (skin == null) break;
+                float[][] headR = vanillaUV(skin, 0, 0, 8, 8, 8);
+                float[][] sideR = vanillaUV(skin, 32, 0, 6, 6, 6);
+                float[][] ribR = vanillaUV(skin, 0, 17, 6, 10, 8);
+                float[][] spineR = vanillaUV(skin, 20, 17, 4, 14, 4);
+                // ribcage + spine
+                drawSheetBox(pv, skin, ribR, x, y, z, yaw,
+                        0, 2.3, 0, 0.75, 0.95, 0.55, bright, flash);
+                drawSheetBox(pv, skin, spineR, x, y, z, yaw,
+                        0, 1.35, 0.05, 0.28, 1.1, 0.28, bright, flash);
+                // three heads
+                drawSheetBox(pv, skin, headR, x, y, z, yaw,
+                        0, 3.05, 0, 0.62, 0.62, 0.62, bright, flash);
+                drawSheetBox(pv, skin, sideR, x, y, z, yaw,
+                        -0.78, 2.95, 0.08, 0.46, 0.46, 0.46, bright, flash);
+                drawSheetBox(pv, skin, sideR, x, y, z, yaw,
+                        0.78, 2.95, 0.08, 0.46, 0.46, 0.46, bright, flash);
+                // invulnerable spawn-ramp armor shell (real overlay sheet)
+                if (m.witherInvulnerable()) {
+                    Sheet armor = firstSheet(
+                            "/assets/mc26/entity/wither/wither_invulnerable.png",
+                            "/assets/mc26/entity/wither/wither_armor.png");
+                    if (armor != null) {
+                        float glow = 0.5f + 0.3f * (float) Math.sin(m.age * 12.0);
+                        drawSheetBox(pv, armor, wholeSheet(armor),
+                                x, y, z, yaw, 0, 1.9, 0.05,
+                                1.0, 2.4, 0.8, bright, glow);
+                    }
+                }
+                break;
+            }
+
+            default:
+                break;
+        }
+        roll = savedRoll;
+    }
+
+    // ================= alpha 0.2.6: classic animals on real sheets ==============
+    //
+    // The classic mobs (pig/sheep/cow/chicken/wolf/zombie/skeleton/creeper/
+    // spider/villager) used to be drawn from hand-painted procedural atlas
+    // tiles with off proportions (floating bodies, wrong sizes). These
+    // methods rebuild every one on its REAL vanilla sheet with Minecraft
+    // proportions. Each returns false when its sheet is missing so the
+    // caller can fall back to the procedural path.
+
+    private static String varSheet(String dir, String file, boolean baby) {
+        Sheet s = sheet("/assets/mc26/entity/" + dir + "/"
+                + file + (baby ? "_baby" : "") + ".png");
+        return s == null ? null : dir + "/" + file + (baby ? "_baby" : "") + ".png";
+    }
+
+    private static Sheet loadSheet(String rel) {
+        return sheet("/assets/mc26/entity/" + rel);
+    }
+
+    // ---- PIG (0.9 x 0.9): classic quadruped, snout on the face -------------
+    public boolean drawPig(Matrix4f pv, Mob m, double x, double y, double z,
+                           float yaw, float bright, float flash,
+                           float swing, float amt) {
+        boolean baby = m != null && m.baby;
+        Sheet skin = loadSheet(varSheet("pig", "pig_temperate", baby) == null
+                ? "pig/pig_temperate.png" : varSheet("pig", "pig_temperate", baby));
+        if (skin == null) return false;
+        float[][] headR = vanillaUV(skin, 0, 0, 8, 8, 8);
+        float[][] bodyR = vanillaUV(skin, 28, 8, 10, 16, 8);
+        float[][] legR = vanillaUV(skin, 0, 16, 4, 6, 4);
+        drawQuadLegs(pv, skin, legR, x, y, z, yaw, swing, amt,
+                0.375, 0.30, -0.26, 0.19, 0.25, 0.375, bright, flash);
+        drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
+                0, 0.625, 0.06, 0.625, 0.5, 1.0, bright, flash);
+        drawSheetBox(pv, skin, headR, x, y, z, yaw,
+                0, 0.75, -0.52, 0.5, 0.5, 0.5, bright, flash);
+        drawSheetBox(pv, skin, vanillaUV(skin, 16, 16, 4, 3, 1), x, y, z, yaw,
+                0, 0.70, -0.81, 0.25, 0.19, 0.06, bright, flash);
+        return true;
+    }
+
+    // ---- SHEEP (0.9 x 1.3): white wool over the skin sheet -----------------
+    public boolean drawSheep(Matrix4f pv, Mob m, double x, double y, double z,
+                             float yaw, float bright, float flash,
+                             float swing, float amt) {
+        boolean baby = m != null && m.baby;
+        String rel = varSheet("sheep", "sheep", baby);
+        Sheet skin = loadSheet(rel == null ? "sheep/sheep.png" : rel);
+        if (skin == null) return false;
+        String woolRel = varSheet("sheep", "sheep_wool", baby);
+        Sheet wool = woolRel == null ? null : loadSheet(woolRel);
+        float[][] headR = vanillaUV(skin, 0, 0, 6, 6, 8);
+        float[][] bodyR = vanillaUV(skin, 28, 8, 8, 16, 6);
+        float[][] legR = vanillaUV(skin, 0, 16, 4, 12, 4);
+        drawQuadLegs(pv, skin, legR, x, y, z, yaw, swing, amt,
+                0.75, 0.30, -0.28, 0.18, 0.25, 0.75, bright, flash);
+        drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
+                0, 0.94, 0.02, 0.5, 0.44, 1.0, bright, flash);
+        drawSheetBox(pv, skin, headR, x, y, z, yaw,
+                0, 1.16, -0.62, 0.375, 0.375, 0.5, bright, flash);
+        if (wool != null) {
+            // grown wool coat + wool cap (the vanilla fur layer)
+            drawSheetBox(pv, wool, vanillaUV(wool, 28, 8, 8, 16, 6),
+                    x, y, z, yaw, 0, 0.93, 0.02, 0.62, 0.56, 1.12, bright, flash);
+            drawSheetBox(pv, wool, vanillaUV(wool, 0, 0, 6, 6, 8),
+                    x, y, z, yaw, 0, 1.17, -0.62, 0.5, 0.5, 0.62, bright, flash);
+        }
+        return true;
+    }
+
+    // ---- COW (0.9 x 1.4) ----------------------------------------------------
+    public boolean drawCow(Matrix4f pv, Mob m, double x, double y, double z,
+                           float yaw, float bright, float flash,
+                           float swing, float amt) {
+        boolean baby = m != null && m.baby;
+        String rel = varSheet("cow", "cow_temperate", baby);
+        Sheet skin = loadSheet(rel == null ? "cow/cow_temperate.png" : rel);
+        if (skin == null) return false;
+        float[][] headR = vanillaUV(skin, 0, 0, 8, 8, 6);
+        float[][] bodyR = vanillaUV(skin, 18, 4, 12, 18, 10);
+        float[][] legR = vanillaUV(skin, 0, 16, 4, 12, 4);
+        drawQuadLegs(pv, skin, legR, x, y, z, yaw, swing, amt,
+                0.75, 0.35, -0.32, 0.22, 0.25, 0.75, bright, flash);
+        drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
+                0, 1.08, 0.02, 0.75, 0.62, 1.125, bright, flash);
+        drawSheetBox(pv, skin, headR, x, y, z, yaw,
+                0, 1.26, -0.78, 0.5, 0.5, 0.375, bright, flash);
+        return true;
+    }
+
+    // ---- CHICKEN (0.4 x 0.7) -------------------------------------------------
+    public boolean drawChicken(Matrix4f pv, Mob m, double x, double y, double z,
+                               float yaw, float bright, float flash,
+                               float swing, float amt) {
+        boolean baby = m != null && m.baby;
+        String rel = varSheet("chicken", "chicken_temperate", baby);
+        Sheet skin = loadSheet(rel == null ? "chicken/chicken_temperate.png" : rel);
+        if (skin == null) return false;
+        float[][] headR = vanillaUV(skin, 0, 0, 4, 6, 3);
+        float[][] bodyR = vanillaUV(skin, 0, 9, 6, 8, 6);
+        float[][] wingR = vanillaUV(skin, 0, 16, 1, 5, 6);
+        float[][] beakR = vanillaUV(skin, 14, 0, 4, 2, 2);
+        float sw = legSwing(swing, amt, 0.6f);
+        // thin legs
+        drawSheetBox(pv, skin, vanillaUV(skin, 0, 23, 3, 5, 3), x, y, z, yaw,
+                -0.07, 0.3125, 0.02, 0.19, 0.3125, 0.19, sw, bright, flash);
+        drawSheetBox(pv, skin, vanillaUV(skin, 0, 23, 3, 5, 3), x, y, z, yaw,
+                0.07, 0.3125, 0.02, 0.19, 0.3125, 0.19, -sw, bright, flash);
+        drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
+                0, 0.50, 0.02, 0.375, 0.375, 0.5, bright, flash);
+        // wings as flat side slabs
+        drawSheetBox(pv, skin, wingR, x, y, z, yaw,
+                -0.22, 0.50, 0.02, 0.07, 0.31, 0.375, bright, flash);
+        drawSheetBox(pv, skin, wingR, x, y, z, yaw,
+                0.22, 0.50, 0.02, 0.07, 0.31, 0.375, bright, flash);
+        drawSheetBox(pv, skin, headR, x, y, z, yaw,
+                0, 0.79, -0.30, 0.25, 0.375, 0.19, bright, flash);
+        drawSheetBox(pv, skin, beakR, x, y, z, yaw,
+                0, 0.80, -0.46, 0.25, 0.125, 0.125, bright, flash);
+        return true;
+    }
+
+    // ---- WOLF (0.6 x 0.85): tame/angry variants + tail -----------------------
+    public boolean drawWolf(Matrix4f pv, Mob m, double x, double y, double z,
+                            float yaw, float bright, float flash,
+                            float swing, float amt) {
+        boolean baby = m != null && m.baby;
+        boolean tamed = m != null && m.tamed;
+        boolean angry = m != null && m.angry;
+        String file = angry ? "wolf_angry" : (tamed ? "wolf_tame" : "wolf");
+        String rel = varSheet("wolf", file, baby);
+        Sheet skin = loadSheet(rel == null ? "wolf/wolf.png" : rel);
+        if (skin == null) return false;
+        float[][] headR = vanillaUV(skin, 0, 0, 8, 8, 8);
+        float[][] bodyR = vanillaUV(skin, 18, 14, 10, 16, 8);
+        float[][] legR = vanillaUV(skin, 0, 14, 4, 6, 4);
+        float[][] tailR = vanillaUV(skin, 9, 18, 2, 2, 12);
+        drawQuadLegs(pv, skin, legR, x, y, z, yaw, swing, amt,
+                0.42, 0.26, -0.22, 0.16, 0.22, 0.42, bright, flash);
+        drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
+                0, 0.58, 0.06, 0.5, 0.4, 0.85, bright, flash);
+        drawSheetBox(pv, skin, headR, x, y, z, yaw,
+                0, 0.72, -0.52, 0.5, 0.45, 0.4, bright, flash);
+        // tail angled up from the rear
+        drawSheetBox(pv, skin, tailR, x, y, z, yaw,
+                0, 0.62, 0.52, 0.13, 0.4, 0.13, -1.3f, bright, flash);
+        if (tamed) {
+            Sheet col = sheet("/assets/mc26/entity/wolf/wolf_collar.png");
+            if (col == null) col = sheet("/assets/mc26/entity/cat/cat_collar.png");
+            if (col != null) {
+                drawSheetBox(pv, col, wholeSheet(col), x, y, z, yaw,
+                        0, 0.62, -0.30, 0.44, 0.12, 0.14, bright, 0);
+            }
+        }
+        return true;
+    }
+
+    // ---- ZOMBIE (0.6 x 1.95): humanoid, arms held forward --------------------
+    public boolean drawZombie(Matrix4f pv, Mob m, double x, double y, double z,
+                              float yaw, float bright, float flash,
+                              float swing, float amt) {
+        boolean baby = m != null && m.baby;
+        String rel = varSheet("zombie", "zombie", baby);
+        Sheet skin = loadSheet(rel == null ? "zombie/zombie.png" : rel);
+        if (skin == null) return false;
+        return drawHumanoid(pv, skin, x, y, z, yaw, bright, flash, swing, amt,
+                true, false);
+    }
+
+    // ---- SKELETON: thin humanoid + bow arms ----------------------------------
+    public boolean drawSkeleton(Matrix4f pv, Mob m, double x, double y, double z,
+                                float yaw, float bright, float flash,
+                                float swing, float amt) {
+        String rel = varSheet("skeleton", "skeleton", false);
+        Sheet skin = loadSheet(rel == null ? "skeleton/skeleton.png" : rel);
+        if (skin == null) return false;
+        return drawHumanoid(pv, skin, x, y, z, yaw, bright, flash, swing, amt,
+                true, true);
+    }
+
+    /** Shared humanoid layout: head/body/legs + forward arms
+     *  (zombie pose); thin=true squeezes limbs to skeleton width. */
+    private boolean drawHumanoid(Matrix4f pv, Sheet skin, double x, double y,
+                                 double z, float yaw, float bright, float flash,
+                                 float swing, float amt,
+                                 boolean armsForward, boolean thin) {
+        float[][] headR = vanillaUV(skin, 0, 0, 8, 8, 8);
+        float[][] bodyR = vanillaUV(skin, 16, 16, 8, 12, 4);
+        float[][] armR = vanillaUV(skin, 40, 16, 4, 12, 4);
+        float[][] legR = vanillaUV(skin, 0, 16, 4, 12, 4);
+        float w = thin ? 0.13f : 0.25f;
+        float sw = legSwing(swing, amt, 0.75f);
+        // legs (thin: skeleton legs use the arm strip of the sheet)
+        float[][] legL = thin ? vanillaUV(skin, 40, 16, 4, 12, 4) : legR;
+        drawSheetBox(pv, skin, legL, x, y, z, yaw,
+                -0.13, 0.75, 0, w, 0.75, w, sw, bright, flash);
+        drawSheetBox(pv, skin, legL, x, y, z, yaw,
+                0.13, 0.75, 0, w, 0.75, w, -sw, bright, flash);
+        drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
+                0, 1.075, 0, 0.5, 0.75, 0.25, bright, flash);
+        // arms: zombie pose = rotated 90 deg so they point forward (-Z)
+        float armRot = armsForward
+                ? (float) (Math.PI / 2 + Math.sin(swing) * 0.08 * amt)
+                : sw;
+        drawSheetBox(pv, skin, armR, x, y, z, yaw,
+                -0.34, 1.38, 0, w, 0.75, w, armRot, bright, flash);
+        drawSheetBox(pv, skin, armR, x, y, z, yaw,
+                0.34, 1.38, 0, w, 0.75, w, armRot, bright, flash);
+        drawSheetBox(pv, skin, headR, x, y, z, yaw,
+                0, 1.70, 0, 0.5, 0.5, 0.5, bright, flash);
+        return true;
+    }
+
+    // ---- CREEPER (0.6 x 1.7) --------------------------------------------------
+    public boolean drawCreeper(Matrix4f pv, Mob m, double x, double y, double z,
+                               float yaw, float bright, float flash,
+                               float swing, float amt) {
+        Sheet skin = loadSheet("creeper/creeper.png");
+        if (skin == null) return false;
+        float[][] headR = vanillaUV(skin, 0, 0, 8, 8, 8);
+        float[][] bodyR = vanillaUV(skin, 16, 16, 8, 12, 4);
+        float[][] legR = vanillaUV(skin, 0, 16, 4, 6, 4);
+        float sw = legSwing(swing, amt, 0.55f);
+        // four stub legs (diagonal pairs swing opposite)
+        drawSheetBox(pv, skin, legR, x, y, z, yaw, -0.15, 0.375, 0.13,
+                0.25, 0.375, 0.25, sw, bright, flash);
+        drawSheetBox(pv, skin, legR, x, y, z, yaw, 0.15, 0.375, 0.13,
+                0.25, 0.375, 0.25, -sw, bright, flash);
+        drawSheetBox(pv, skin, legR, x, y, z, yaw, -0.15, 0.375, -0.13,
+                0.25, 0.375, 0.25, -sw, bright, flash);
+        drawSheetBox(pv, skin, legR, x, y, z, yaw, 0.15, 0.375, -0.13,
+                0.25, 0.375, 0.25, sw, bright, flash);
+        drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
+                0, 1.05, 0, 0.5, 0.75, 0.25, bright, flash);
+        drawSheetBox(pv, skin, headR, x, y, z, yaw,
+                0, 1.68, 0, 0.5, 0.5, 0.5, bright, flash);
+        return true;
+    }
+
+    // ---- SPIDER (1.4 x 0.9): head + thorax + abdomen + 8 legs -----------------
+    public boolean drawSpider(Matrix4f pv, Mob m, double x, double y, double z,
+                              float yaw, float bright, float flash,
+                              float swing, float amt) {
+        Sheet skin = loadSheet("spider/spider.png");
+        if (skin == null) return false;
+        float[][] headR = vanillaUV(skin, 32, 4, 8, 8, 8);
+        float[][] thoraxR = vanillaUV(skin, 0, 0, 6, 6, 6);
+        float[][] abdomenR = vanillaUV(skin, 0, 12, 10, 8, 12);
+        float[][] legR = vanillaUV(skin, 18, 3, 15, 4, 4);
+        drawSheetBox(pv, skin, abdomenR, x, y, z, yaw,
+                0, 0.45, 0.55, 0.625, 0.5, 0.75, bright, flash);
+        drawSheetBox(pv, skin, thoraxR, x, y, z, yaw,
+                0, 0.45, -0.05, 0.375, 0.375, 0.375, bright, flash);
+        drawSheetBox(pv, skin, headR, x, y, z, yaw,
+                0, 0.45, -0.50, 0.5, 0.5, 0.4, bright, flash);
+        // eight legs: angled outward slabs alternating stride
+        float sw = legSwing(swing, amt, 0.5f);
+        for (int i = 0; i < 4; i++) {
+            float zoff = -0.34f + i * 0.24f;
+            float a = (i % 2 == 0) ? sw : -sw;
+            float rot = 1.15f + a;
+            drawSheetBox(pv, skin, legR, x, y, z, yaw,
+                    -0.42, 0.50, zoff, 0.7, 0.09, 0.09, rot, bright, flash);
+            drawSheetBox(pv, skin, legR, x, y, z, yaw,
+                    0.42, 0.50, zoff, 0.7, 0.09, 0.09, -rot, bright, flash);
+        }
+        return true;
+    }
+
+    // ---- VILLAGER (0.6 x 1.95): real 26.x VillagerModel rects -------------
+    // robe(0,38) 8x20x6, torso(16,20) 8x12x6, arms(44,22) 4x8x4,
+    // hands(40,38) 8x4x4, legs(0,22) 4x12x4, nose(24,0) 2x4x2.
+    public boolean drawVillager(Matrix4f pv, Mob m, double x, double y, double z,
+                                float yaw, float bright, float flash,
+                                float swing, float amt) {
+        boolean baby = m != null && m.baby;
+        String rel = varSheet("villager", "villager", baby);
+        Sheet skin = loadSheet(rel == null ? "villager/villager.png" : rel);
+        if (skin == null) return false;
+        float[][] headR = vanillaUV(skin, 0, 0, 8, 10, 8);
+        float[][] noseR = vanillaUV(skin, 24, 0, 2, 4, 2);
+        float[][] robeR = vanillaUV(skin, 0, 38, 8, 20, 6);
+        float[][] torsoR = vanillaUV(skin, 16, 20, 8, 12, 6);
+        float[][] handsR = vanillaUV(skin, 40, 38, 8, 4, 4);
+        float[][] legR = vanillaUV(skin, 0, 22, 4, 12, 4);
+        float sw = legSwing(swing, amt, 0.7f);
+        drawSheetBox(pv, skin, legR, x, y, z, yaw,
+                -0.13, 0.75, 0, 0.25, 0.75, 0.25, sw, bright, flash);
+        drawSheetBox(pv, skin, legR, x, y, z, yaw,
+                0.13, 0.75, 0, 0.25, 0.75, 0.25, -sw, bright, flash);
+        drawSheetBox(pv, skin, torsoR, x, y, z, yaw,
+                0, 1.31, 0, 0.5, 0.75, 0.375, bright, flash);
+        // long robe over the torso down to the shins
+        drawSheetBox(pv, skin, robeR, x, y, z, yaw,
+                0, 1.16, 0.02, 0.52, 1.25, 0.4, bright, flash);
+        // crossed arms bar in front (the vanilla folded arms)
+        drawSheetBox(pv, skin, handsR, x, y, z, yaw,
+                0, 1.42, -0.24, 0.52, 0.2, 0.26, bright, flash);
+        drawSheetBox(pv, skin, headR, x, y, z, yaw,
+                0, 1.78, 0, 0.5, 0.625, 0.5, bright, flash);
+        drawSheetBox(pv, skin, noseR, x, y, z, yaw,
+                0, 1.66, -0.29, 0.125, 0.25, 0.125, bright, flash);
+        return true;
+    }
+
+    // ---- R3-A end-of-frame extras: boats, projectiles, leads -------------------
+
+    /** Draws every live boat from the oak.png hull sheet. */
+    private void drawBoats() {
+        if (!frameValid) return;
+        java.util.List<Boat> live = Boat.LIVE;
+        if (live.isEmpty()) return;
+        Sheet oak = sheet("/assets/mc26/entity/boat/oak.png");
+        if (oak == null) return;
+        float bright = Math.max(0.35f, Math.min(1f, frameBright > 0 ? frameBright : 0.85f));
+        float[][] floorR = vanillaUV(oak, 0, 0, 13, 8, 8);
+        float[][] sideR = vanillaUV(oak, 0, 8, 2, 15, 2);
+        float[][] endR = vanillaUV(oak, 24, 8, 15, 2, 2);
+        float[][] paddleR = vanillaUV(oak, 2, 32, 4, 12, 4);
+        synchronized (live) {
+            for (Boat b : live) {
+                if (b.dead) continue;
+                float yaw = b.yaw;
+                drawSheetBox(framePv, oak, floorR, b.x, b.y, b.z, yaw,
+                        0, 0.12, 0, 0.95, 0.1, 1.7, bright, 0);
+                drawSheetBox(framePv, oak, sideR, b.x, b.y, b.z, yaw,
+                        -0.47, 0.32, 0, 0.08, 0.34, 1.7, bright, 0);
+                drawSheetBox(framePv, oak, sideR, b.x, b.y, b.z, yaw,
+                        0.47, 0.32, 0, 0.08, 0.34, 1.7, bright, 0);
+                drawSheetBox(framePv, oak, endR, b.x, b.y, b.z, yaw,
+                        0, 0.32, -0.83, 0.95, 0.34, 0.08, bright, 0);
+                drawSheetBox(framePv, oak, endR, b.x, b.y, b.z, yaw,
+                        0, 0.32, 0.83, 0.95, 0.34, 0.08, bright, 0);
+                // paddles stroke while the rider paddles
+                float stroke = b.riddenByPlayer
+                        ? (float) Math.sin(b.age * 7.0) * 0.8f : 0f;
+                drawSheetBox(framePv, oak, paddleR, b.x, b.y, b.z, yaw,
+                        -0.55, 0.5, -0.05, 0.1, 0.55, 0.16, stroke, bright, 0);
+                drawSheetBox(framePv, oak, paddleR, b.x, b.y, b.z, yaw,
+                        0.55, 0.5, -0.05, 0.1, 0.55, 0.16, -stroke, bright, 0);
+            }
+        }
+    }
+
+    /** Draws the R3-A projectiles (snowball: real atlas sprite tile;
+     *  wither skull: real wither head region; bolt: real arrow tile). */
+    private void drawProjectiles() {
+        if (!frameValid) return;
+        float bright = Math.max(0.35f, Math.min(1f, frameBright > 0 ? frameBright : 0.85f));
+        int[] snowTiles = {TextureAtlas.T_SNOWBALL, TextureAtlas.T_SNOWBALL,
+                TextureAtlas.T_SNOWBALL, TextureAtlas.T_SNOWBALL,
+                TextureAtlas.T_SNOWBALL, TextureAtlas.T_SNOWBALL};
+        int[] boltTiles = {TextureAtlas.T_ARROW, TextureAtlas.T_ARROW,
+                TextureAtlas.T_ARROW, TextureAtlas.T_ARROW,
+                TextureAtlas.T_ARROW, TextureAtlas.T_ARROW};
+        Sheet witherHead = sheet("/assets/mc26/entity/wither/wither.png");
+        float[][] skullR = witherHead != null
+                ? vanillaUV(witherHead, 0, 0, 8, 8, 8) : null;
+
+        synchronized (SnowballEntity.LIVE) {
+            for (SnowballEntity s : SnowballEntity.LIVE) {
+                if (s.dead) continue;
+                drawBox(framePv, s.x, s.y, s.z, 0f, 0, 0, 0,
+                        0.2, 0.2, 0.2, snowTiles, bright, 0);
+            }
+        }
+        synchronized (PillagerBolt.LIVE) {
+            for (PillagerBolt b : PillagerBolt.LIVE) {
+                if (b.dead) continue;
+                float byaw = b.lastVX == 0 && b.lastVZ == 0 ? 0f
+                        : (float) Math.atan2(-b.lastVX, -b.lastVZ);
+                drawBox(framePv, b.x, b.y, b.z, byaw, 0, 0, 0,
+                        0.08, 0.08, 0.5, boltTiles, bright, 0);
+            }
+        }
+        if (skullR != null) {
+            synchronized (WitherSkullEntity.LIVE) {
+                for (WitherSkullEntity s : WitherSkullEntity.LIVE) {
+                    if (s.dead) continue;
+                    drawSheetBox(framePv, witherHead, skullR,
+                            s.x, s.y, s.z, 0f, 0, 0, 0,
+                            0.42, 0.42, 0.42, bright,
+                            0.35f + 0.25f * (float) Math.sin(s.age * 18.0));
+                }
+            }
+        }
+    }
+
+    /** Lead ropes: thin lead_knot-textured segments from the holder's hand
+     *  to each tied mob's neck, plus the knot itself. */
+    private void drawLeadLines() {
+        if (!frameValid) return;
+        Sheet knot = sheet("/assets/mc26/entity/lead_knot/lead_knot.png");
+        if (knot == null) return;
+        float bright = Math.max(0.35f, Math.min(1f, frameBright > 0 ? frameBright : 0.85f));
+        float[][] knotR = wholeSheet(knot);
+        Mob.pruneLive();
+        java.util.List<Mob> live = Mob.LIVE;
+        synchronized (live) {
+            for (Mob m : live) {
+                if (m.dead || m.dying || m.leadHolderId < 0) continue;
+                double[] hand = MobSpawns.leadPos(m.leadHolderId);
+                if (hand == null) continue;
+                double nx = m.x, ny = m.y + m.height * 0.85, nz = m.z;
+                drawLeadSegment(framePv, knot, knotR, hand[0], hand[1], hand[2],
+                        nx, ny, nz, bright);
+            }
+        }
+    }
+
+    /** One stretched thin box between two points (the rope visual). */
+    private void drawLeadSegment(Matrix4f pv, Sheet knot, float[][] knotR,
+                                 double x0, double y0, double z0,
+                                 double x1, double y1, double z1,
+                                 float bright) {
+        double dx = x1 - x0, dy = y1 - y0, dz = z1 - z0;
+        double len = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        if (len < 0.05) return;
+        float yaw = (float) Math.atan2(-dx, -dz);
+        float pitch = (float) Math.atan2(dy, Math.sqrt(dx * dx + dz * dz));
+        float mx = (float) ((x0 + x1) / 2.0);
+        float my = (float) ((y0 + y1) / 2.0);
+        float mz = (float) ((z0 + z1) / 2.0);
+        model.translation(mx, my, mz)
+                .rotateY(yaw)
+                .rotateX(pitch)
+                .scale(0.035f, 0.035f, (float) len);
+        drawSheet(pv, knot, knotR, bright, 0);
+        // knot at the mob's neck
+        drawSheetBox(pv, knot, knotR, x1, y1, z1, yaw, 0, 0, 0,
+                0.14, 0.14, 0.14, bright, 0);
+    }
+
     public void dispose() {
         for (Mesh m : boxes.values()) {
             GL30.glDeleteVertexArrays(m.vao);
             GL15.glDeleteBuffers(m.vbo);
         }
         boxes.clear();
+        for (Mesh m : sheetMeshes.values()) {
+            GL30.glDeleteVertexArrays(m.vao);
+            GL15.glDeleteBuffers(m.vbo);
+        }
+        sheetMeshes.clear();
         shader.dispose();
     }
 

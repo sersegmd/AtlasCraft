@@ -1,6 +1,7 @@
 package com.mineclone.render;
 
 import com.mineclone.Config;
+import com.mineclone.Options;
 import com.mineclone.world.Chunk;
 import com.mineclone.world.World;
 import org.joml.FrustumIntersection;
@@ -22,16 +23,22 @@ import java.util.Map;
  * blended pass (water, sorted back to front), plus the targeted-block
  * outline. Chunk meshes live in VAOs managed here.
  *
- * Vertex layout (11 floats / 44 bytes): pos(3), uvLocal(2), tileOrigin(2),
- * uvScale(2), skyLight(1), blockLight(1). Greedy-meshed quads carry uvLocal
- * in block units; the fragment shader re-tiles the atlas tile across the
- * quad with fract(), so merged quads are visually identical to the many
+ * Vertex layout (12 floats / 48 bytes): pos(3), uvLocal(2), tileOrigin(2),
+ * uvScale(2), skyLight(1), blockLight(1), wave(1). Greedy-meshed quads carry
+ * uvLocal in block units; the fragment shader re-tiles the atlas tile across
+ * the quad with fract(), so merged quads are visually identical to the many
  * small quads they replaced. The two light channels are pre-multiplied by
  * face shade + ambient occlusion; the shader combines them with the sky
  * brightness (day factor).
+ *
+ * Shaders-lite pack (all gated by the uFancy uniform, set per frame from
+ * Options.fancyGraphics()): the wave attribute marks leaves (1, small xz
+ * sway) and exposed water surfaces (2, gentle y bob) for the vertex shader;
+ * the fragment shader adds a cheap fresnel-ish sky reflection on water-top
+ * pixels. uTime drives both plus the existing torch flicker.
  */
 public final class WorldRenderer {
-    private static final int STRIDE = 44; // 11 floats
+    private static final int STRIDE = 48; // 12 floats
     private static final float TILE_EPS = 0.5f / 16f; // half texel in tile space
 
     private static final String VS = """
@@ -42,16 +49,34 @@ public final class WorldRenderer {
         layout (location = 3) in vec2 aScale; // atlas tile size
         layout (location = 4) in float aSky;
         layout (location = 5) in float aBlk;
+        layout (location = 6) in float aWave; // 0 static, 1 leaves, 2 water top
         uniform mat4 uPV;
         uniform vec3 uOffset;
+        uniform float uFancy;                 // Options.fancyGraphics() gate
+        uniform float uTime;                  // seconds since start
         out vec2 vUV;
         out vec2 vTile;
         out vec2 vScale;
         out float vSky;
         out float vBlk;
+        out float vWave;
         out vec3 vWorld;
         void main() {
             vec3 w = aPos + uOffset;
+            // Shaders-lite wave displacement (Fancy graphics only): leaves
+            // sway gently in xz, exposed water surfaces bob in y. The phase
+            // is derived from the world position so blocks de-phase
+            // naturally; amplitudes are tiny and purely visual.
+            if (uFancy > 0.5 && aWave > 0.5) {
+                float phase = w.x * 0.9 + w.z * 1.3;
+                if (aWave > 1.5) {
+                    w.y += sin(uTime * 2.0 + phase) * 0.04;   // water bob
+                } else {
+                    float sway = sin(uTime * 1.4 + phase) * 0.03;
+                    w.x += sway;
+                    w.z += sway * 0.7;                        // leaf sway
+                }
+            }
             vWorld = w;
             gl_Position = uPV * vec4(w, 1.0);
             vUV = aUV;
@@ -59,6 +84,7 @@ public final class WorldRenderer {
             vScale = aScale;
             vSky = aSky;
             vBlk = aBlk;
+            vWave = aWave;
         }
         """;
 
@@ -69,6 +95,7 @@ public final class WorldRenderer {
         in vec2 vScale;
         in float vSky;
         in float vBlk;
+        in float vWave;
         in vec3 vWorld;
         uniform sampler2D uAtlas;
         uniform float uSkyBright;
@@ -81,7 +108,8 @@ public final class WorldRenderer {
         uniform vec4 uColor;
         uniform vec3 uPointPos;  // held-torch position (world space)
         uniform float uPointOn;  // held-torch contribution 0..1
-        uniform float uTime;     // seconds; subtle torch flicker
+        uniform float uTime;     // seconds; torch flicker + water sparkle
+        uniform float uFancy;    // Options.fancyGraphics() gate
         out vec4 frag;
         void main() {
             if (uUseOverride > 0.5) {
@@ -108,6 +136,26 @@ public final class WorldRenderer {
                           * (1.0 + 0.1 * (0.7 * sin(uTime * 9.0)
                                         + 0.3 * sin(uTime * 23.0)));
             vec3 c = tex.rgb * max(vec3(l), torchWarm * atten);
+            // Shaders-lite water reflection (Fancy only, exposed water tops
+            // marked wave == 2): a cheap fresnel-ish sky mix. uCam is the
+            // camera world position; grazing view angles (looking along the
+            // surface) blend in the fog/sky color plus a moving specular
+            // sparkle from two sine ripples on the reflected ray - no extra
+            // texture fetches, so it stays integrated-GPU friendly. The
+            // strength scales with uSkyBright so night water stays dark.
+            if (uFancy > 0.5 && vWave > 1.5) {
+                vec3 vdir = normalize(vWorld - uCam);
+                float down = clamp(-vdir.y, 0.0, 1.0);      // 1 = straight down
+                float fres = pow(1.0 - down, 3.0);
+                float ripple = sin(vWorld.x * 3.1 + uTime * 2.2)
+                             * sin(vWorld.z * 2.7 - uTime * 1.9)
+                             + 0.5 * sin((vWorld.x + vWorld.z) * 5.3 + uTime * 3.7);
+                float sparkle = pow(max(ripple, 0.0), 6.0);
+                vec3 refl = uFogColor * (0.85 + 0.9 * sparkle);
+                float amt = clamp(fres * 0.5 * uSkyBright, 0.0, 0.8);
+                c = mix(c, refl, amt);
+                c += vec3(1.0, 0.98, 0.88) * (sparkle * fres * 0.30 * uSkyBright);
+            }
             float d = distance(vWorld, uCam);
             float f = clamp((d - uFogStart) / (uFogEnd - uFogStart), 0.0, 1.0);
             frag = vec4(mix(c, uFogColor, f), tex.a * uAlpha);
@@ -131,9 +179,22 @@ public final class WorldRenderer {
     private final Map<Long, GpuMesh> opaque = new HashMap<>();
     private final Map<Long, GpuMesh> trans = new HashMap<>();
 
+    // Shared CPU staging buffer for mesh uploads: ONE direct buffer reused
+    // by every upload (chunk passes + crack decal) instead of a fresh
+    // memAllocFloat/memFree per upload. Grown on demand by
+    // ensureStageCapacity(); freed only in dispose().
+    private FloatBuffer meshStage;
+
     // Held-torch dynamic light (set by Game every frame; world space).
     private float torchX, torchY, torchZ, torchOn;
     private final long createdNanos = System.nanoTime();
+
+    // Night-vision potion brightness (0..1, pushed by player.Vitals each
+    // tick via setNightVision). While > 0 the per-frame uSkyBright is lifted
+    // toward a 0.55 floor so caves and night terrain stay visible; daytime
+    // brightness values are already above the floor and pass through
+    // unchanged. volatile: read on the render thread, written on the tick.
+    private static volatile float nightVision = 0f;
 
     // Frame statistics for the F3 debug overlay (spec section 10).
     public int lastFrameVertices = 0;
@@ -165,27 +226,57 @@ public final class WorldRenderer {
 
     }
 
-    /** Uploads (or replaces) the GPU meshes of a chunk. */
+    /** Uploads (or replaces) the GPU meshes of a chunk. When a mesh already
+     *  exists for the chunk its VAO/VBO are REUSED: glBufferData re-specifies
+     *  the same VBO object, so the attribute pointers recorded in the VAO at
+     *  creation time stay valid (no delete + recreate churn on re-meshes of
+     *  the same chunk). A pass that lost all of its geometry (e.g. drained
+     *  water) drops its stale mesh instead. */
     public void upload(Chunk c) {
         long key = World.key(c.cx, c.cz);
-        deleteMesh(key);
         totalMeshUploads++;
-        if (c.opaqueCount > 0) {
-            opaque.put(key, createMesh(c.opaqueVerts, c.opaqueCount));
+        putMesh(opaque, key, c.opaqueVerts, c.opaqueCount);
+        putMesh(trans, key, c.transVerts, c.transCount);
+    }
+
+    /** Uploads one pass mesh for a chunk key, reusing an existing VAO/VBO
+     *  when the key already has one and disposing the stale mesh when the
+     *  pass became empty. */
+    private void putMesh(Map<Long, GpuMesh> meshes, long key,
+                         float[] verts, int vertexCount) {
+        GpuMesh m = meshes.get(key);
+        if (vertexCount <= 0) {
+            if (m != null) {
+                meshes.remove(key);
+                destroyMesh(m);
+            }
+            return;
         }
-        if (c.transCount > 0) {
-            trans.put(key, createMesh(c.transVerts, c.transCount));
+        meshes.put(key, m == null ? createMesh(verts, vertexCount)
+                                  : reuploadMesh(m, verts, vertexCount));
+    }
+
+    /** Grows the shared staging buffer so it holds at least n floats,
+     *  doubling its capacity when more room is needed (initial size 4096).
+     *  The buffer is never freed here - only dispose() releases it. */
+    private void ensureStageCapacity(int n) {
+        if (meshStage == null) {
+            meshStage = MemoryUtil.memAllocFloat(Math.max(4096, n));
+        } else if (meshStage.capacity() < n) {
+            MemoryUtil.memFree(meshStage);
+            meshStage = MemoryUtil.memAllocFloat(Math.max(meshStage.capacity() * 2, n));
         }
     }
 
-    private static GpuMesh createMesh(float[] verts, int vertexCount) {
-        FloatBuffer buf = MemoryUtil.memAllocFloat(verts.length);
-        buf.put(verts).flip();
+    private GpuMesh createMesh(float[] verts, int vertexCount) {
+        ensureStageCapacity(verts.length);
+        meshStage.clear();
+        meshStage.put(verts).flip();
         int vao = GL30.glGenVertexArrays();
         int vbo = GL15.glGenBuffers();
         GL30.glBindVertexArray(vao);
         GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, vbo);
-        GL15.glBufferData(GL15.GL_ARRAY_BUFFER, buf, GL15.GL_STATIC_DRAW);
+        GL15.glBufferData(GL15.GL_ARRAY_BUFFER, meshStage, GL15.GL_STATIC_DRAW);
         GL20.glEnableVertexAttribArray(0);
         GL20.glVertexAttribPointer(0, 3, GL11.GL_FLOAT, false, STRIDE, 0);
         GL20.glEnableVertexAttribArray(1);
@@ -198,9 +289,26 @@ public final class WorldRenderer {
         GL20.glVertexAttribPointer(4, 1, GL11.GL_FLOAT, false, STRIDE, 36);
         GL20.glEnableVertexAttribArray(5);
         GL20.glVertexAttribPointer(5, 1, GL11.GL_FLOAT, false, STRIDE, 40);
+        GL20.glEnableVertexAttribArray(6);
+        GL20.glVertexAttribPointer(6, 1, GL11.GL_FLOAT, false, STRIDE, 44);
         GL30.glBindVertexArray(0);
-        MemoryUtil.memFree(buf);
         return new GpuMesh(vao, vbo, vertexCount);
+    }
+
+    /** Re-uploads new vertex data into an existing VAO/VBO pair: the VAO is
+     *  just re-bound while the SAME VBO object is re-specified with
+     *  glBufferData, so the attribute pointers recorded at creation time
+     *  remain valid. Returns a GpuMesh wrapping the unchanged GL objects
+     *  with the updated vertex count. */
+    private GpuMesh reuploadMesh(GpuMesh m, float[] verts, int vertexCount) {
+        ensureStageCapacity(verts.length);
+        meshStage.clear();
+        meshStage.put(verts).flip();
+        GL30.glBindVertexArray(m.vao);
+        GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, m.vbo);
+        GL15.glBufferData(GL15.GL_ARRAY_BUFFER, meshStage, GL15.GL_STATIC_DRAW);
+        GL30.glBindVertexArray(0);
+        return new GpuMesh(m.vao, m.vbo, vertexCount);
     }
 
     public void deleteMesh(long key) {
@@ -237,6 +345,24 @@ public final class WorldRenderer {
         torchOn = on;
     }
 
+    /** Night-vision potion brightness (contract from player.Vitals):
+     *  strength01 is clamped to 0..1. While > 0, the world shader's sky
+     *  brightness is lifted toward a 0.55 floor (blended by the strength),
+     *  so caves and night terrain stay readable; full daylight is already
+     *  above the floor and renders unchanged. */
+    public static void setNightVision(float strength01) {
+        nightVision = Math.max(0f, Math.min(1f, strength01));
+    }
+
+    /** Applies the night-vision floor to the frame's sky brightness: the
+     *  lift blends toward max(skyBright, 0.55) scaled by the potion
+     *  strength, so strength 0 (or a bright day) is a no-op. */
+    private static float nightVisionSkyBright(float skyBright) {
+        if (nightVision <= 0f) return skyBright;
+        float lifted = Math.max(skyBright, 0.55f);
+        return skyBright + (lifted - skyBright) * nightVision;
+    }
+
     public void render(World world, FrustumIntersection fi,
                        org.joml.Matrix4f pv, double camX, double camY, double camZ,
                        float skyBright, float fogR, float fogG, float fogB,
@@ -244,7 +370,13 @@ public final class WorldRenderer {
         shader.use();
         shader.setMat4("uPV", pv);
         shader.set("uAtlas", 0);
-        shader.set("uSkyBright", skyBright);
+        // Shaders-lite frame uniforms: uFancy gates every wave/reflection
+        // term (Fast graphics renders the classic static look), uTime drives
+        // the leaf/water motion, torch flicker and water sparkle. Both are
+        // pushed once per frame here and shared by both passes.
+        shader.set("uFancy", Options.get().fancyGraphics() ? 1.0f : 0.0f);
+        shader.set("uTime", (System.nanoTime() - createdNanos) * 1e-9f);
+        shader.set("uSkyBright", nightVisionSkyBright(skyBright));
         shader.set("uFogColor", fogR, fogG, fogB);
         shader.set("uFogStart", fogStart);
         shader.set("uFogEnd", fogEnd);
@@ -252,12 +384,11 @@ public final class WorldRenderer {
         shader.set("uUseOverride", 0.0f);
         shader.set("uAlpha", 1.0f);
         // Held-torch uniforms: shared by the opaque AND water passes of this
-        // frame (the light must also tint the water surface). Only the time
-        // and position are pushed while lit; switching off is a single write.
+        // frame (the light must also tint the water surface). Only the
+        // position is pushed while lit; switching off is a single write.
         if (torchOn > 0.0f) {
             shader.set("uPointPos", torchX, torchY, torchZ);
             shader.set("uPointOn", torchOn);
-            shader.set("uTime", (System.nanoTime() - createdNanos) * 1e-9f);
         } else {
             shader.set("uPointOn", 0.0f);
         }
@@ -518,7 +649,7 @@ public final class WorldRenderer {
         int[][] tangents = {{0, 2}, {0, 2}, {2, 1}, {2, 1}, {0, 1}, {0, 1}};
         boolean[] mirror = {false, false, true, false, false, true};
         float u0 = tileUV[0], v0 = tileUV[1], su = tileUV[2], sv = tileUV[3];
-        float[] out = new float[6 * 6 * 11];
+        float[] out = new float[6 * 6 * 12];
         int i = 0;
         for (int f = 0; f < 6; f++) {
             int au = tangents[f][0], av = tangents[f][1];
@@ -540,6 +671,7 @@ public final class WorldRenderer {
                 out[i++] = sv;
                 out[i++] = 1;  // sky light: full bright so cracks stay visible
                 out[i++] = 1;  // block light
+                out[i++] = 0;  // wave: the decal stays static
             }
         }
         return out;
@@ -551,5 +683,9 @@ public final class WorldRenderer {
         GL30.glDeleteVertexArrays(outlineVao);
         GL15.glDeleteBuffers(outlineVbo);
         shader.dispose();
+        if (meshStage != null) {
+            MemoryUtil.memFree(meshStage);
+            meshStage = null;
+        }
     }
 }

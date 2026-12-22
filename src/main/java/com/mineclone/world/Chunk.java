@@ -8,6 +8,12 @@ import com.mineclone.Config;
  * work (no OpenGL), which lets tests run headless; the renderer uploads
  * the arrays.
  *
+ * W1: {@code blocks} is a short[] - one VOL cell holds an UNSIGNED SHORT
+ * id (0..65535) instead of a signed byte, so the id space carries the
+ * extended blocks (>= 256). get()/set() speak plain ints; the RLE save
+ * codec and the network chunk payload live in SaveManager / Packet
+ * (format v2 over shorts, legacy byte chunks widened on import).
+ *
  * Meshing is GREEDY (spec section 6): coplanar visible faces of the same
  * block id are merged into larger quads. Merging is only allowed between
  * faces whose four corner light values are identical (compared exactly via
@@ -25,7 +31,7 @@ public final class Chunk {
     public final int cx, cz;          // chunk coordinates
     public final int worldX, worldZ;  // world-space origin of this chunk
 
-    public byte[] blocks = new byte[VOL];
+    public short[] blocks = new short[VOL];   // W1: was byte[]; one unsigned-short block id per cell
 
     // Two flood-filled light channels (0..15 each), maintained by LightEngine.
     public byte[] skyLight   = new byte[VOL];
@@ -48,11 +54,16 @@ public final class Chunk {
      *  volatile: workers mesh/light while the main thread edits blocks. */
     public volatile int maxSolidY = HEIGHT - 1;
 
-    /** Scans down from the top for the highest non-air block. Called after
-     *  bulk block assignment (generation, save load, network chunk). */
+    /** Scans down for the highest non-air block. Called after bulk block
+     *  assignment (generation, save load, network chunk). If a content-top
+     *  hint is already present (below the world top), the scan starts there:
+     *  WorldGen.generate() leaves an UPPER BOUND of the highest block it
+     *  wrote, which skips the empty-sky fraction of the column. For fresh
+     *  chunks (maxSolidY == HEIGHT-1, the default) the scan is unchanged. */
     public void recomputeMaxSolidY() {
         final int AREA = SIZE * SIZE;
-        for (int y = HEIGHT - 1; y >= 0; y--) {
+        final int startY = Math.min(HEIGHT - 1, maxSolidY);
+        for (int y = startY; y >= 0; y--) {
             int base = y * AREA;
             for (int i = 0; i < AREA; i++) {
                 if (blocks[base + i] != Block.AIR) {
@@ -72,12 +83,15 @@ public final class Chunk {
      *  generation never pops abruptly onto the screen. */
     public long firstDrawnNanos = 0;
 
-    // Geometry results (filled by buildGeometry). Layout per vertex (11 floats):
-    // x, y, z, uvLocal(2), tileOrigin(2), uvScale(2), skyLight, blockLight.
+    // Geometry results (filled by buildGeometry). Layout per vertex (12 floats):
+    // x, y, z, uvLocal(2), tileOrigin(2), uvScale(2), skyLight, blockLight, wave.
     // uvLocal is in block units (0..extent) and is fract()-tiled in the
     // fragment shader inside the atlas tile described by tileOrigin/uvScale.
     // Face shade + ambient occlusion are pre-multiplied into BOTH light
-    // values; the shader combines them with the day factor.
+    // values; the shader combines them with the day factor. The wave value
+    // (0 static / 1 leaves / 2 exposed water surface) feeds the shaders-lite
+    // vertex displacement; merged quads never blend wave classes (it is part
+    // of the greedy merge key, like the corner lights).
     public float[] opaqueVerts = new float[0];
     public int     opaqueCount = 0;
     public float[] transVerts  = new float[0];
@@ -94,15 +108,21 @@ public final class Chunk {
         return lx + lz * SIZE + y * SIZE * SIZE;
     }
 
-    public byte get(int lx, int y, int lz) {
+    public int get(int lx, int y, int lz) {
         if (y < 0) return Block.BEDROCK;
         if (y >= HEIGHT) return Block.AIR;
-        return blocks[index(lx, y, lz)];
+        // C3: out-of-range lx/lz used to wrap silently into a WRONG y-layer
+        // (no AIOOBE because of the index layout). Treat as air instead.
+        if (lx < 0 || lx >= SIZE || lz < 0 || lz >= SIZE) return Block.AIR;
+        return blocks[index(lx, y, lz)] & 0xFFFF;
     }
 
-    public void set(int lx, int y, int lz, byte id) {
+    public void set(int lx, int y, int lz, int id) {
         if (y < 0 || y >= HEIGHT) return;
-        blocks[index(lx, y, lz)] = id;
+        // C3: same guard as get() - a bad coordinate must never write into
+        // another layer of the array.
+        if (lx < 0 || lx >= SIZE || lz < 0 || lz >= SIZE) return;
+        blocks[index(lx, y, lz)] = (short) id;
         // maintain the content-height bound: raise cheaply, rescan when the
         // top block itself is removed
         if (id != Block.AIR) {
@@ -227,13 +247,15 @@ public final class Chunk {
         }
 
         void vertex(float x, float y, float z, float u, float v,
-                    float tu, float tv, float su, float sv, float sky, float blk) {
-            ensure(11);
+                    float tu, float tv, float su, float sv, float sky, float blk,
+                    float w) {
+            ensure(12);
             a[n++] = x; a[n++] = y; a[n++] = z;
             a[n++] = u; a[n++] = v;
             a[n++] = tu; a[n++] = tv;
             a[n++] = su; a[n++] = sv;
             a[n++] = sky; a[n++] = blk;
+            a[n++] = w;
         }
 
         float[] trim() {
@@ -266,12 +288,12 @@ public final class Chunk {
         return v - (v < 0 ? -SIZE : (v >= SIZE ? SIZE : 0));
     }
 
-    private byte blockAt(int lx, int y, int lz) {
+    private int blockAt(int lx, int y, int lz) {
         if (y < 0) return Block.BEDROCK;
         if (y >= HEIGHT) return Block.AIR;
         Chunk c = chunkFor(lx, lz);
         if (c == null) return Block.AIR;
-        return c.blocks[index(adjust(lx), y, adjust(lz))];
+        return c.blocks[index(adjust(lx), y, adjust(lz))] & 0xFFFF;
     }
 
     private int skyAt(int lx, int y, int lz) {
@@ -289,7 +311,7 @@ public final class Chunk {
         return c.blockLight[index(adjust(lx), y, adjust(lz))] & 0xFF;
     }
 
-    private static boolean occludes(byte id) {
+    private static boolean occludes(int id) {
         return Block.by(id).lightOpacity >= 15;
     }
 
@@ -365,9 +387,9 @@ public final class Chunk {
         greedyPass(op, tr);
 
         this.opaqueVerts = op.trim();
-        this.opaqueCount = op.n / 11;
+        this.opaqueCount = op.n / 12;
         this.transVerts  = tr.trim();
-        this.transCount  = tr.n / 11;
+        this.transCount  = tr.n / 12;
         this.meshDirty   = false;
     }
 
@@ -379,7 +401,13 @@ public final class Chunk {
     /** Preallocated per-visible-cell corner light tuples (no allocation in
      *  the hot meshing loop - the old code allocated 4 arrays per cell). */
     private final int[][] snap = new int[4][4];
-    private final int[] cellOrigins = new int[SIZE * HEIGHT * 3];
+    /** Per-thread cell-origin scratch (D2): a per-chunk 68 KB array used to
+     *  stay alive for the whole session after buildGeometry; a ThreadLocal
+     *  keeps one buffer per worker thread and nothing on the chunk itself. */
+    private static final ThreadLocal<int[]> CELL_ORIGINS =
+            ThreadLocal.withInitial(() -> new int[SIZE * HEIGHT * 3]);
+    /** Reused per-quad vertex scratch for emitGreedyQuad (4 verts x 12 floats). */
+    private final float[][] quadScratch = new float[4][12];
 
     private void greedyPass(Verts op, Verts tr) {
         // Content bound: nothing above maxSolidY can emit a face or cast
@@ -407,22 +435,40 @@ public final class Chunk {
                         else if (f < 4) { lx = slice; y = v; lz = u; }
                         else            { lx = u; y = v; lz = slice; }
 
-                        byte id = blockAt(lx, y, lz);
+                        int id = blockAt(lx, y, lz);
                         if (id == Block.AIR) continue;
                         Block self = Block.by(id);
                         if (self.shape != Block.SHAPE_CUBE
                                 && self.shape != Block.SHAPE_FLUID) continue;
+                        // 26.2: the chest, enchanting table and piston head
+                        // render as inset boxes / plates emitted per-block by
+                        // the special-shape pass below; greedy full-cube quads
+                        // would double-render them.
+                        if (insetBoxVisual(id)) continue;
 
                         int nx = lx + FACE_NORMAL[f][0];
                         int ny = y  + FACE_NORMAL[f][1];
                         int nz = lz + FACE_NORMAL[f][2];
-                        byte nb = blockAt(nx, ny, nz);
+                        int nb = blockAt(nx, ny, nz);
                         Block N = Block.by(nb);
 
+                        // The inset-box blocks are flagged opaque by the
+                        // registration, but their rendered boxes sit 1-16 px
+                        // inside the cell: if neighbours culled their faces
+                        // against them the reveal gaps would show straight
+                        // through the world. Keep neighbour faces drawn
+                        // (mesher-side only; the Block flags stay untouched).
+                        boolean nOpq = N.opaque && !insetBoxVisual(nb);
+
                         boolean draw;
-                        if (Block.isFluid(id))      draw = !N.opaque && !Block.sameFluid(id, nb);
-                        else if (id == Block.GLASS) draw = !N.opaque && nb != Block.GLASS;
-                        else                        draw = !N.opaque;
+                        if (Block.isFluid(id))      draw = !nOpq && !Block.sameFluid(id, nb);
+                        // glass + the W1 translucent cubes (honey/slime) hide
+                        // same-id internal faces like water does
+                        else if (id == Block.GLASS
+                                || id == Block.HONEY_BLOCK
+                                || id == Block.SLIME_BLOCK)
+                                                    draw = !nOpq && nb != id;
+                        else                        draw = !nOpq;
                         if (!draw) continue;
                         if (f == 0 && self.texTop < 0) continue;
                         if (f == 1 && self.texBottom < 0) continue;
@@ -434,6 +480,10 @@ public final class Chunk {
                         boolean lowerTop = Block.isFluid(id)
                                 && !Block.sameFluid(id, blockAt(lx, y + 1, lz));
 
+                        // Shaders-lite wave class (see waveFor): part of the
+                        // merge key so merged quads share it like light/AO.
+                        int wave = (int) waveFor(id, lowerTop, f, lx, y, lz);
+
                         // corner light tuples indexed by mask corner (mu*2+mv)
                         int au = FACE_TANGENTS[f][0], av = FACE_TANGENTS[f][1];
                         for (int c = 0; c < 4; c++) {
@@ -444,8 +494,9 @@ public final class Chunk {
                             dst[0] = clTmp[0]; dst[1] = clTmp[1];
                             dst[2] = clTmp[2]; dst[3] = clTmp[3];
                         }
-                        keyA[v * maskU + u] = packKeyA(id, lowerTop, f, snap);
+                        keyA[v * maskU + u] = packKeyA(id, lowerTop, wave, f, snap);
                         keyB[v * maskU + u] = packKeyB(f, snap);
+                        int[] cellOrigins = CELL_ORIGINS.get();
                         cellOrigins[(v * maskU + u) * 3]     = lx;
                         cellOrigins[(v * maskU + u) * 3 + 1] = y;
                         cellOrigins[(v * maskU + u) * 3 + 2] = lz;
@@ -480,6 +531,7 @@ public final class Chunk {
                             for (int du = 0; du < w; du++) keyA[row + du] = -1L;
                         }
 
+                        int[] cellOrigins = CELL_ORIGINS.get();
                         emitGreedyQuad(op, tr, f, w, h, a, b, nNormal,
                                 cellOrigins[i * 3], cellOrigins[i * 3 + 1], cellOrigins[i * 3 + 2]);
                         u += w - 1;
@@ -493,9 +545,18 @@ public final class Chunk {
             int base = y * SIZE * SIZE;
             for (int lz = 0; lz < SIZE; lz++) {
                 for (int lx = 0; lx < SIZE; lx++) {
-                    byte id = blocks[base + lz * SIZE + lx];
+                    int id = blocks[base + lz * SIZE + lx] & 0xFFFF;
                     if (id == Block.AIR) continue;
                     Block self = Block.by(id);
+                    // 26.2 mesher-only shapes (visual only; collision and
+                    // drops stay as registered). Checked BEFORE the shape
+                    // dispatch: the brewing stand registers as a cross and
+                    // the repeaters as flat tiles, but they render as boxes.
+                    if (id == Block.CHEST)         { emitChest(op, lx, y, lz, self); continue; }
+                    if (id == Block.ENCHANT_TABLE) { emitEnchantTable(op, lx, y, lz, self); continue; }
+                    if (id == Block.BREWING_STAND) { emitBrewingStand(op, lx, y, lz, self); continue; }
+                    if (isRepeaterComparator(id))  { emitRepeaterSlab(op, lx, y, lz, self); continue; }
+                    if (id == Block.PISTON_HEAD)   { emitPistonHead(op, lx, y, lz, self); continue; }
                     if (self.shape == Block.SHAPE_CROSS) emitCross(op, lx, y, lz, self);
                     else if (self.shape == Block.SHAPE_TORCH) emitTorch(op, lx, y, lz, self);
                     else if (self.shape == Block.SHAPE_FLAT) emitFlat(op, lx, y, lz, self);
@@ -507,13 +568,20 @@ public final class Chunk {
         }
     }
 
-    /** Packs id + flags + the 4 quantized sky values into one long. */
-    private long packKeyA(byte id, boolean lowerTop, int f, int[][] corners) {
-        long k = ((long) (id & 0xFF) << 56) | (lowerTop ? 1L << 55 : 0L);
+    /**
+     * Packs id + flags + the wave class + the 4 quantized sky values into
+     * one long. W1 widened the id field from 8 to 16 bits (block ids now
+     * reach past 255): id 48..63, lowerTop bit 47, wave bits 45..46, sky
+     * quants 13..44 (m=0..3 at shifts 37/29/21/13). Bits 0..12 stay zero,
+     * so the empty-cell sentinel (-1L) is still never produced.
+     */
+    private long packKeyA(int id, boolean lowerTop, int wave, int f, int[][] corners) {
+        long k = ((long) (id & 0xFFFF) << 48) | (lowerTop ? 1L << 47 : 0L)
+                | ((long) (wave & 0x3) << 45);
         for (int m = 0; m < 4; m++) {
             float v = cornerSkyF(f, corners[m]);
             int q = (int) (v * 255f + 0.5f) & 0xFF;
-            k |= (long) q << (47 - m * 8);
+            k |= (long) q << (37 - m * 8);
         }
         return k;
     }
@@ -533,13 +601,15 @@ public final class Chunk {
      * Emits one merged quad. (w, h) is the size in blocks; keyA/keyB carry
      * the reference cell's id + corner-light keys. Exact corner lights are
      * recomputed at the reference cell; positions are computed directly in
-     * face-axis space.
+     * face-axis space. (bit layout mirrors packKeyA; W1 widened the id to
+     * 16 bits.)
      */
     private void emitGreedyQuad(Verts op, Verts tr, int f, int w, int h,
                                 long keyA, long keyB, int nNormal,
                                 int lx, int y, int lz) {
-        byte id = (byte) ((keyA >> 56) & 0xFF);
-        boolean lowerTop = (keyA & (1L << 55)) != 0;
+        int id = (int) ((keyA >>> 48) & 0xFFFF);
+        boolean lowerTop = (keyA & (1L << 47)) != 0;
+        float wave = (keyA >> 45) & 0x3;
         Block self = Block.by(id);
         boolean isWater = Block.isWater(id);
         boolean isFluid = Block.isFluid(id);
@@ -549,6 +619,24 @@ public final class Chunk {
                     : lowerTop ? 0.125f : 0f;
 
         int tile = (f == 0) ? self.texTop : (f == 1) ? self.texBottom : sideTile(self, f);
+        // 26.2 mesher tile overrides (visual only; the registration keeps the
+        // legacy tiles for icons and item models):
+        if (tile >= 0) {
+            if (id == Block.LAMP_OFF) {
+                tile = com.mineclone.render.TextureAtlas.T_REDSTONE_LAMP;
+            } else if (id == Block.LAMP_ON) {
+                tile = com.mineclone.render.TextureAtlas.T_REDSTONE_LAMP_ON;
+            } else if (id == Block.PISTON || id == Block.STICKY_PISTON) {
+                // Push-face orientation is not reachable from the mesher, so
+                // the sticky slime tile covers all four sides of the sticky
+                // piston (noted deviation); the wood face tile elsewhere.
+                if (f == 1) tile = com.mineclone.render.TextureAtlas.T_PISTON;
+                else if (f >= 2) tile = id == Block.STICKY_PISTON
+                        ? com.mineclone.render.TextureAtlas.T_PISTON_STICKY
+                        : com.mineclone.render.TextureAtlas.T_PISTON;
+                // top face keeps the registration's texTop = T_PISTON
+            }
+        }
         if (tile < 0) return;
         float[] uvr = atlasUV(tile);
 
@@ -560,7 +648,9 @@ public final class Chunk {
         boolean translucent = isWater || Block.isStainedGlass(id) || id == Block.ICE;
         Verts sink = translucent ? tr : op;
 
-        float[][] quad = new float[4][11];
+        // D1: reused per-chunk scratch (a chunk is meshed by one worker at a
+        // time, so an instance field is safe and allocation-free)
+        float[][] quad = this.quadScratch;
         boolean mirrorU = FACE_UV_MIRROR[f];
         for (int c = 0; c < 4; c++) {
             float[] ca = FACE_CORNERS[f][c];
@@ -586,6 +676,7 @@ public final class Chunk {
             quad[c][5] = uvr[0];   quad[c][6] = uvr[1];
             quad[c][7] = uvr[2];   quad[c][8] = uvr[3];
             quad[c][9] = sky;      quad[c][10] = blk;
+            quad[c][11] = wave;
         }
         sinkTri(sink, quad, 0, 1, 2);
         sinkTri(sink, quad, 0, 2, 3);
@@ -594,7 +685,8 @@ public final class Chunk {
     private static void sinkTri(Verts sink, float[][] quad, int i0, int i1, int i2) {
         for (int i : new int[] {i0, i1, i2}) {
             float[] q = quad[i];
-            sink.vertex(q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8], q[9], q[10]);
+            sink.vertex(q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8],
+                    q[9], q[10], q[11]);
         }
     }
 
@@ -613,6 +705,33 @@ public final class Chunk {
     }
 
     // ---- Non-cube shapes -----------------------------------------------------
+
+    /** Shaders-lite wave class for a greedy cell: 0 = static, 1 = leaves
+     *  (xz sway), 2 = exposed water surface (y bob). Water tops count only
+     *  when the cell above is air, exactly the classic "still surface" test. */
+    private float waveFor(int id, boolean lowerTop, int f, int lx, int y, int lz) {
+        if (id == Block.LEAVES || id == Block.BIRCH_LEAVES
+                || id == Block.SPRUCE_LEAVES) return 1f;
+        if (f == 0 && Block.isWater(id) && lowerTop
+                && blockAt(lx, y + 1, lz) == Block.AIR) return 2f;
+        return 0f;
+    }
+
+    /** Blocks that render as inset boxes / plates although the registration
+     *  flags them opaque (chest, enchanting table, piston head). Excluded
+     *  from greedy meshing and exempted from neighbour face culling - see
+     *  the greedyPass comment. Purely visual; Block flags stay untouched. */
+    private static boolean insetBoxVisual(int id) {
+        return id == Block.CHEST || id == Block.ENCHANT_TABLE
+                || id == Block.PISTON_HEAD;
+    }
+
+    /** The four redstone repeater/comparator states (rendered as 2/16 slabs
+     *  instead of the flat tiles their registration uses). */
+    private static boolean isRepeaterComparator(int id) {
+        return id == Block.REPEATER || id == Block.REPEATER_ON
+                || id == Block.COMPARATOR || id == Block.COMPARATOR_ON;
+    }
 
     /** Two crossed quads, each emitted double-sided. */
     private void emitCross(Verts sink, int lx, int y, int lz, Block self) {
@@ -636,12 +755,12 @@ public final class Chunk {
     private void crossQuad(Verts sink, float bx0, float bz0, float bx1, float bz1,
                            float y0, float y1, float u0, float v0, float su, float sv,
                            float sky, float blk) {
-        sink.vertex(bx0, y0, bz0, 0, 0, u0, v0, su, sv, sky, blk);
-        sink.vertex(bx1, y0, bz1, 1, 0, u0, v0, su, sv, sky, blk);
-        sink.vertex(bx1, y1, bz1, 1, 1, u0, v0, su, sv, sky, blk);
-        sink.vertex(bx0, y0, bz0, 0, 0, u0, v0, su, sv, sky, blk);
-        sink.vertex(bx1, y1, bz1, 1, 1, u0, v0, su, sv, sky, blk);
-        sink.vertex(bx0, y1, bz0, 0, 1, u0, v0, su, sv, sky, blk);
+        sink.vertex(bx0, y0, bz0, 0, 0, u0, v0, su, sv, sky, blk, 0);
+        sink.vertex(bx1, y0, bz1, 1, 0, u0, v0, su, sv, sky, blk, 0);
+        sink.vertex(bx1, y1, bz1, 1, 1, u0, v0, su, sv, sky, blk, 0);
+        sink.vertex(bx0, y0, bz0, 0, 0, u0, v0, su, sv, sky, blk, 0);
+        sink.vertex(bx1, y1, bz1, 1, 1, u0, v0, su, sv, sky, blk, 0);
+        sink.vertex(bx0, y1, bz0, 0, 1, u0, v0, su, sv, sky, blk, 0);
     }
 
     private void emitTorch(Verts sink, int lx, int y, int lz, Block self) {
@@ -661,7 +780,11 @@ public final class Chunk {
                 su0, sv0, su1 - su0, sv1 - sv0, sky, blk);
     }
 
-    /** Flat horizontal quad near the floor (redstone wire), double-sided. */
+    /** Flat horizontal quad near the floor (redstone wire), double-sided.
+     *  Rails reuse this shape (see Block registration): the tile's bars run
+     *  along texture v, which maps to world z here, so the default facing
+     *  is north-south - rail orientation metadata is not reachable from the
+     *  mesher (noted default). */
     private void emitFlat(Verts sink, int lx, int y, int lz, Block self) {
         float[] uvr = atlasUV(self.texSide);
         float h = y + 0.0625f;
@@ -669,19 +792,19 @@ public final class Chunk {
         float blk = Math.max(blkAt(lx, y, lz), self.lightEmission) / 15f;
         float x0 = lx, x1 = lx + 1, z0 = lz, z1 = lz + 1;
         // up-facing side (CCW seen from above, normal +Y)
-        sink.vertex(x0, h, z0, 0, 0, uvr[0], uvr[1], uvr[2], uvr[3], sky, blk);
-        sink.vertex(x0, h, z1, 0, 1, uvr[0], uvr[1], uvr[2], uvr[3], sky, blk);
-        sink.vertex(x1, h, z1, 1, 1, uvr[0], uvr[1], uvr[2], uvr[3], sky, blk);
-        sink.vertex(x0, h, z0, 0, 0, uvr[0], uvr[1], uvr[2], uvr[3], sky, blk);
-        sink.vertex(x1, h, z1, 1, 1, uvr[0], uvr[1], uvr[2], uvr[3], sky, blk);
-        sink.vertex(x1, h, z0, 1, 0, uvr[0], uvr[1], uvr[2], uvr[3], sky, blk);
+        sink.vertex(x0, h, z0, 0, 0, uvr[0], uvr[1], uvr[2], uvr[3], sky, blk, 0);
+        sink.vertex(x0, h, z1, 0, 1, uvr[0], uvr[1], uvr[2], uvr[3], sky, blk, 0);
+        sink.vertex(x1, h, z1, 1, 1, uvr[0], uvr[1], uvr[2], uvr[3], sky, blk, 0);
+        sink.vertex(x0, h, z0, 0, 0, uvr[0], uvr[1], uvr[2], uvr[3], sky, blk, 0);
+        sink.vertex(x1, h, z1, 1, 1, uvr[0], uvr[1], uvr[2], uvr[3], sky, blk, 0);
+        sink.vertex(x1, h, z0, 1, 0, uvr[0], uvr[1], uvr[2], uvr[3], sky, blk, 0);
         // down-facing side (CCW seen from below, normal -Y)
-        sink.vertex(x0, h, z0, 0, 0, uvr[0], uvr[1], uvr[2], uvr[3], sky, blk);
-        sink.vertex(x1, h, z0, 1, 0, uvr[0], uvr[1], uvr[2], uvr[3], sky, blk);
-        sink.vertex(x1, h, z1, 1, 1, uvr[0], uvr[1], uvr[2], uvr[3], sky, blk);
-        sink.vertex(x0, h, z0, 0, 0, uvr[0], uvr[1], uvr[2], uvr[3], sky, blk);
-        sink.vertex(x1, h, z1, 1, 1, uvr[0], uvr[1], uvr[2], uvr[3], sky, blk);
-        sink.vertex(x0, h, z1, 0, 1, uvr[0], uvr[1], uvr[2], uvr[3], sky, blk);
+        sink.vertex(x0, h, z0, 0, 0, uvr[0], uvr[1], uvr[2], uvr[3], sky, blk, 0);
+        sink.vertex(x1, h, z0, 1, 0, uvr[0], uvr[1], uvr[2], uvr[3], sky, blk, 0);
+        sink.vertex(x1, h, z1, 1, 1, uvr[0], uvr[1], uvr[2], uvr[3], sky, blk, 0);
+        sink.vertex(x0, h, z0, 0, 0, uvr[0], uvr[1], uvr[2], uvr[3], sky, blk, 0);
+        sink.vertex(x1, h, z1, 1, 1, uvr[0], uvr[1], uvr[2], uvr[3], sky, blk, 0);
+        sink.vertex(x0, h, z1, 0, 1, uvr[0], uvr[1], uvr[2], uvr[3], sky, blk, 0);
     }
 
     // ---- Slabs, doors and ladders ---------------------------------------------
@@ -696,7 +819,7 @@ public final class Chunk {
     }
 
     /** Thin door panel: closed sits against one cell edge, open is rotated. */
-    private void emitDoor(Verts sink, int lx, int y, int lz, byte id) {
+    private void emitDoor(Verts sink, int lx, int y, int lz, int id) {
         float[] uvr = atlasUV(Block.isDoorLower(id)
                 ? com.mineclone.render.TextureAtlas.T_DOOR_LOWER : com.mineclone.render.TextureAtlas.T_DOOR_UPPER);
         float sky = skyAt(lx, y, lz) / 15f;
@@ -730,60 +853,172 @@ public final class Chunk {
         crossQuad(sink, lx + 1 - i, lz + 1, lx + 1 - i, lz, y0, y1, u0, v0, su, sv, sky, blk);
     }
 
+    // ---- 26.2 boxes (chest, enchanting table, brewing stand, repeaters) -----
+
+    /**
+     * Chest: the classic 14/16 x 14/16 x 14/16 box sitting on the floor
+     * (1 px inset on every side of the registered full cube). Facing uses
+     * the same mechanism as the per-face tiles: the registration puts
+     * T_CHEST_FRONT on texNorth, so the front (and its painted latch -
+     * TextureAtlas.chestPx draws it, no extra tile needed) faces north by
+     * default; the mesher has no facing metadata to rotate it. Purely
+     * visual: collision and drops stay on the full-cube block, and the
+     * neighbour faces against the chest keep rendering (insetBoxVisual).
+     */
+    private void emitChest(Verts sink, int lx, int y, int lz, Block self) {
+        float sky = skyAt(lx, y, lz) / 15f;
+        float blk = Math.max(blkAt(lx, y, lz), self.lightEmission) / 15f;
+        float i = 1 / 16f;
+        emitBoxFaces(sink,
+                lx + i, y, lz + i,
+                lx + 1 - i, y + 14 / 16f, lz + 1 - i,
+                atlasUV(self.texTop), atlasUV(self.texBottom),
+                atlasUV(sideTile(self, 2)), atlasUV(sideTile(self, 3)),
+                atlasUV(sideTile(self, 4)), atlasUV(sideTile(self, 5)),
+                sky, blk);
+    }
+
+    /**
+     * Enchanting table: the classic 12/16-tall pedestal. T_ENCHANT_TABLE
+     * on every face - the tile already carries the obsidian frame and the
+     * open book, and the atlas has no dedicated side tile (the dark border
+     * pixels read as the obsidian sides). The 4/16 gap above the box is
+     * sealed because neighbour faces still render against this block.
+     */
+    private void emitEnchantTable(Verts sink, int lx, int y, int lz, Block self) {
+        float sky = skyAt(lx, y, lz) / 15f;
+        float blk = Math.max(blkAt(lx, y, lz), self.lightEmission) / 15f;
+        float[] uvr = atlasUV(self.texSide);
+        emitBoxFaces(sink, lx, y, lz, lx + 1, y + 12 / 16f, lz + 1,
+                uvr, uvr, uvr, uvr, uvr, uvr, sky, blk);
+    }
+
+    /**
+     * Brewing stand: 3/16-thick base slab with the 6/16-wide stand post
+     * rising the full cell height through it (vanilla silhouette). Both
+     * use sub-rects of T_BREWING_STAND: the solid gray base band for the
+     * slab, the rod column for the post (kept inside opaque pixels so the
+     * cutout pass never punches holes in the box faces).
+     */
+    private void emitBrewingStand(Verts sink, int lx, int y, int lz, Block self) {
+        float sky = skyAt(lx, y, lz) / 15f;
+        float blk = Math.max(blkAt(lx, y, lz), self.lightEmission) / 15f;
+        float[] t = atlasUV(self.texSide);
+        // slab: the gray base band (tile rows 0..2, px 3..12)
+        float[] slab = {t[0] + 3 / 16f * t[2], t[1],
+                10 / 16f * t[2], 3 / 16f * t[3]};
+        emitBoxFaces(sink, lx, y, lz, lx + 1, y + 3 / 16f, lz + 1,
+                slab, slab, slab, slab, slab, slab, sky, blk);
+        // post: the rod column (tile px 5..10, rows 4..14) with a solid
+        // arm-band cap for the top face
+        float[] rod = {t[0] + 5 / 16f * t[2], t[1] + 4 / 16f * t[3],
+                6 / 16f * t[2], 10 / 16f * t[3]};
+        float[] cap = {t[0] + 5 / 16f * t[2], t[1] + 6 / 16f * t[3],
+                6 / 16f * t[2], 2 / 16f * t[3]};
+        emitBoxFaces(sink,
+                lx + 5 / 16f, y, lz + 5 / 16f,
+                lx + 11 / 16f, y + 1, lz + 11 / 16f,
+                cap, cap, rod, rod, rod, rod, sky, blk);
+    }
+
+    /**
+     * Repeater / comparator: the classic 2/16-thick stone slab. The top
+     * face carries the full repeater/comparator tile so the torch marks
+     * read from above; the sides show the tile's smooth-stone top band
+     * (rows 0..1) at the matching 2/16 height. Orientation is not
+     * mesher-reachable, so the torches face north (texture v axis), the
+     * same default the flat-tile rendering had.
+     */
+    private void emitRepeaterSlab(Verts sink, int lx, int y, int lz, Block self) {
+        float sky = skyAt(lx, y, lz) / 15f;
+        float blk = Math.max(blkAt(lx, y, lz), self.lightEmission) / 15f;
+        float[] t = atlasUV(self.texSide);
+        float[] rim = {t[0], t[1], t[2], 2 / 16f * t[3]};
+        emitBoxFaces(sink, lx, y, lz, lx + 1, y + 2 / 16f, lz + 1,
+                t, rim, rim, rim, rim, rim, sky, blk);
+    }
+
+    /**
+     * Piston head: the 4/16-thick plate that rides on the extension arm,
+     * T_PISTON_HEAD on every face. Orientation is not mesher-reachable, so
+     * the plate sits on the cell floor (correct for the common upward
+     * piston, whose head cell is right above the body; noted default).
+     */
+    private void emitPistonHead(Verts sink, int lx, int y, int lz, Block self) {
+        float sky = skyAt(lx, y, lz) / 15f;
+        float blk = Math.max(blkAt(lx, y, lz), self.lightEmission) / 15f;
+        float[] uvr = atlasUV(self.texSide);
+        emitBoxFaces(sink, lx, y, lz, lx + 1, y + 4 / 16f, lz + 1,
+                uvr, uvr, uvr, uvr, uvr, uvr, sky, blk);
+    }
+
     /** Emits all 6 faces of an axis-aligned box with the given sub-UVs. */
     private void emitBox(Verts sink,
                          float x0, float y0, float z0,
                          float x1, float y1, float z1,
                          float u0, float v0, float su, float sv,
                          float sky, float blk) {
-        // Winding contract: each face is CCW seen from outside, matching the
-        // FACE_CORNERS table (see the orientation contract at the top).
+        emitBoxFaces(sink, x0, y0, z0, x1, y1, z1,
+                new float[] {u0, v0, su, sv}, new float[] {u0, v0, su, sv},
+                new float[] {u0, v0, su, sv}, new float[] {u0, v0, su, sv},
+                new float[] {u0, v0, su, sv}, new float[] {u0, v0, su, sv},
+                sky, blk);
+    }
+
+    /** Emits all 6 faces of an axis-aligned box, each face with its own
+     *  atlas UV rect (order +Y, -Y, +X, -X, +Z, -Z; each rect is
+     *  {u0, v0, du, dv}). Winding matches the FACE_CORNERS contract used by
+     *  emitBox (CCW seen from outside, texture v = 0 at the face's bottom
+     *  edge, u flipped on +X / -Z so tiles are unmirrored). */
+    private void emitBoxFaces(Verts sink,
+                              float x0, float y0, float z0,
+                              float x1, float y1, float z1,
+                              float[] uvTop, float[] uvBottom,
+                              float[] uvEast, float[] uvWest,
+                              float[] uvSouth, float[] uvNorth,
+                              float sky, float blk) {
         // +Y (u=x, v=z)
-        sink.vertex(x0, y1, z0, 0, 0, u0, v0, su, sv, sky, blk);
-        sink.vertex(x0, y1, z1, 0, 1, u0, v0, su, sv, sky, blk);
-        sink.vertex(x1, y1, z1, 1, 1, u0, v0, su, sv, sky, blk);
-        sink.vertex(x0, y1, z0, 0, 0, u0, v0, su, sv, sky, blk);
-        sink.vertex(x1, y1, z1, 1, 1, u0, v0, su, sv, sky, blk);
-        sink.vertex(x1, y1, z0, 1, 0, u0, v0, su, sv, sky, blk);
+        sink.vertex(x0, y1, z0, 0, 0, uvTop[0], uvTop[1], uvTop[2], uvTop[3], sky, blk, 0);
+        sink.vertex(x0, y1, z1, 0, 1, uvTop[0], uvTop[1], uvTop[2], uvTop[3], sky, blk, 0);
+        sink.vertex(x1, y1, z1, 1, 1, uvTop[0], uvTop[1], uvTop[2], uvTop[3], sky, blk, 0);
+        sink.vertex(x0, y1, z0, 0, 0, uvTop[0], uvTop[1], uvTop[2], uvTop[3], sky, blk, 0);
+        sink.vertex(x1, y1, z1, 1, 1, uvTop[0], uvTop[1], uvTop[2], uvTop[3], sky, blk, 0);
+        sink.vertex(x1, y1, z0, 1, 0, uvTop[0], uvTop[1], uvTop[2], uvTop[3], sky, blk, 0);
         // -Y (u=x, v=z)
-        sink.vertex(x0, y0, z0, 0, 0, u0, v0, su, sv, sky, blk);
-        sink.vertex(x1, y0, z0, 1, 0, u0, v0, su, sv, sky, blk);
-        sink.vertex(x1, y0, z1, 1, 1, u0, v0, su, sv, sky, blk);
-        sink.vertex(x0, y0, z0, 0, 0, u0, v0, su, sv, sky, blk);
-        sink.vertex(x1, y0, z1, 1, 1, u0, v0, su, sv, sky, blk);
-        sink.vertex(x0, y0, z1, 0, 1, u0, v0, su, sv, sky, blk);
-        // +X (u=z mirrored, v=y): u flipped so textures are unmirrored.
-        // ORIENTATION CONTRACT (matches FACE_UV_MIRROR[2] / emitGreedyQuad):
-        // viewed from outside (east, looking west) screen-right is north
-        // (z0), so texture u = 0 at z1 and u = 1 at z0. The old corner table
-        // had u=0 at z0, mirroring the east faces of slabs, doors and torch
-        // boxes relative to every other +X face in the engine.
-        sink.vertex(x1, y1, z0, 1, 1, u0, v0, su, sv, sky, blk);
-        sink.vertex(x1, y1, z1, 0, 1, u0, v0, su, sv, sky, blk);
-        sink.vertex(x1, y0, z1, 0, 0, u0, v0, su, sv, sky, blk);
-        sink.vertex(x1, y1, z0, 1, 1, u0, v0, su, sv, sky, blk);
-        sink.vertex(x1, y0, z1, 0, 0, u0, v0, su, sv, sky, blk);
-        sink.vertex(x1, y0, z0, 1, 0, u0, v0, su, sv, sky, blk);
+        sink.vertex(x0, y0, z0, 0, 0, uvBottom[0], uvBottom[1], uvBottom[2], uvBottom[3], sky, blk, 0);
+        sink.vertex(x1, y0, z0, 1, 0, uvBottom[0], uvBottom[1], uvBottom[2], uvBottom[3], sky, blk, 0);
+        sink.vertex(x1, y0, z1, 1, 1, uvBottom[0], uvBottom[1], uvBottom[2], uvBottom[3], sky, blk, 0);
+        sink.vertex(x0, y0, z0, 0, 0, uvBottom[0], uvBottom[1], uvBottom[2], uvBottom[3], sky, blk, 0);
+        sink.vertex(x1, y0, z1, 1, 1, uvBottom[0], uvBottom[1], uvBottom[2], uvBottom[3], sky, blk, 0);
+        sink.vertex(x0, y0, z1, 0, 1, uvBottom[0], uvBottom[1], uvBottom[2], uvBottom[3], sky, blk, 0);
+        // +X (u=z mirrored, v=y): u flipped so textures are unmirrored
+        // (same contract as emitBox, see the comment there).
+        sink.vertex(x1, y1, z0, 1, 1, uvEast[0], uvEast[1], uvEast[2], uvEast[3], sky, blk, 0);
+        sink.vertex(x1, y1, z1, 0, 1, uvEast[0], uvEast[1], uvEast[2], uvEast[3], sky, blk, 0);
+        sink.vertex(x1, y0, z1, 0, 0, uvEast[0], uvEast[1], uvEast[2], uvEast[3], sky, blk, 0);
+        sink.vertex(x1, y1, z0, 1, 1, uvEast[0], uvEast[1], uvEast[2], uvEast[3], sky, blk, 0);
+        sink.vertex(x1, y0, z1, 0, 0, uvEast[0], uvEast[1], uvEast[2], uvEast[3], sky, blk, 0);
+        sink.vertex(x1, y0, z0, 1, 0, uvEast[0], uvEast[1], uvEast[2], uvEast[3], sky, blk, 0);
         // -X (u=z, v=y)
-        sink.vertex(x0, y0, z0, 0, 0, u0, v0, su, sv, sky, blk);
-        sink.vertex(x0, y0, z1, 1, 0, u0, v0, su, sv, sky, blk);
-        sink.vertex(x0, y1, z1, 1, 1, u0, v0, su, sv, sky, blk);
-        sink.vertex(x0, y0, z0, 0, 0, u0, v0, su, sv, sky, blk);
-        sink.vertex(x0, y1, z1, 1, 1, u0, v0, su, sv, sky, blk);
-        sink.vertex(x0, y1, z0, 0, 1, u0, v0, su, sv, sky, blk);
+        sink.vertex(x0, y0, z0, 0, 0, uvWest[0], uvWest[1], uvWest[2], uvWest[3], sky, blk, 0);
+        sink.vertex(x0, y0, z1, 1, 0, uvWest[0], uvWest[1], uvWest[2], uvWest[3], sky, blk, 0);
+        sink.vertex(x0, y1, z1, 1, 1, uvWest[0], uvWest[1], uvWest[2], uvWest[3], sky, blk, 0);
+        sink.vertex(x0, y0, z0, 0, 0, uvWest[0], uvWest[1], uvWest[2], uvWest[3], sky, blk, 0);
+        sink.vertex(x0, y1, z1, 1, 1, uvWest[0], uvWest[1], uvWest[2], uvWest[3], sky, blk, 0);
+        sink.vertex(x0, y1, z0, 0, 1, uvWest[0], uvWest[1], uvWest[2], uvWest[3], sky, blk, 0);
         // +Z (u=x, v=y)
-        sink.vertex(x0, y0, z1, 0, 0, u0, v0, su, sv, sky, blk);
-        sink.vertex(x1, y0, z1, 1, 0, u0, v0, su, sv, sky, blk);
-        sink.vertex(x1, y1, z1, 1, 1, u0, v0, su, sv, sky, blk);
-        sink.vertex(x0, y0, z1, 0, 0, u0, v0, su, sv, sky, blk);
-        sink.vertex(x1, y1, z1, 1, 1, u0, v0, su, sv, sky, blk);
-        sink.vertex(x0, y1, z1, 0, 1, u0, v0, su, sv, sky, blk);
+        sink.vertex(x0, y0, z1, 0, 0, uvSouth[0], uvSouth[1], uvSouth[2], uvSouth[3], sky, blk, 0);
+        sink.vertex(x1, y0, z1, 1, 0, uvSouth[0], uvSouth[1], uvSouth[2], uvSouth[3], sky, blk, 0);
+        sink.vertex(x1, y1, z1, 1, 1, uvSouth[0], uvSouth[1], uvSouth[2], uvSouth[3], sky, blk, 0);
+        sink.vertex(x0, y0, z1, 0, 0, uvSouth[0], uvSouth[1], uvSouth[2], uvSouth[3], sky, blk, 0);
+        sink.vertex(x1, y1, z1, 1, 1, uvSouth[0], uvSouth[1], uvSouth[2], uvSouth[3], sky, blk, 0);
+        sink.vertex(x0, y1, z1, 0, 1, uvSouth[0], uvSouth[1], uvSouth[2], uvSouth[3], sky, blk, 0);
         // -Z (u=x mirrored, v=y): u flipped so textures are unmirrored
-        sink.vertex(x1, y0, z0, 0, 0, u0, v0, su, sv, sky, blk);
-        sink.vertex(x0, y0, z0, 1, 0, u0, v0, su, sv, sky, blk);
-        sink.vertex(x0, y1, z0, 1, 1, u0, v0, su, sv, sky, blk);
-        sink.vertex(x1, y0, z0, 0, 0, u0, v0, su, sv, sky, blk);
-        sink.vertex(x0, y1, z0, 1, 1, u0, v0, su, sv, sky, blk);
-        sink.vertex(x1, y1, z0, 0, 1, u0, v0, su, sv, sky, blk);
+        sink.vertex(x1, y0, z0, 0, 0, uvNorth[0], uvNorth[1], uvNorth[2], uvNorth[3], sky, blk, 0);
+        sink.vertex(x0, y0, z0, 1, 0, uvNorth[0], uvNorth[1], uvNorth[2], uvNorth[3], sky, blk, 0);
+        sink.vertex(x0, y1, z0, 1, 1, uvNorth[0], uvNorth[1], uvNorth[2], uvNorth[3], sky, blk, 0);
+        sink.vertex(x1, y0, z0, 0, 0, uvNorth[0], uvNorth[1], uvNorth[2], uvNorth[3], sky, blk, 0);
+        sink.vertex(x0, y1, z0, 1, 1, uvNorth[0], uvNorth[1], uvNorth[2], uvNorth[3], sky, blk, 0);
+        sink.vertex(x1, y1, z0, 0, 1, uvNorth[0], uvNorth[1], uvNorth[2], uvNorth[3], sky, blk, 0);
     }
 }

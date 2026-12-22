@@ -27,6 +27,11 @@ public final class Apps {
     /** One app instance. A new instance is created every time its window opens. */
     public interface App {
         String title();
+        /** Called by MineOS when the window geometry is decided or changes
+         *  (open / maximize / restore) so size-dependent INPUT math matches
+         *  the layout from the very first frame, not only after the first
+         *  render pass has run. Apps without size-dependent input ignore it. */
+        default void onResize(float w, float h) {}
         void handleInput(Input in, double[] m);
         void update(float dt);
         void render(UiRenderer ui, TextureAtlas atlas, float x, float y, float w, float h);
@@ -66,7 +71,12 @@ public final class Apps {
         private void reset() {
             body.clear();
             int cy = ROWS / 2;
-            for (int i = 4; i >= 1; i--) body.addFirst(new int[] {i, cy});
+            // head FIRST, body trailing BEHIND it (head x=4, tail x=1). The
+            // old spawn built the deque the other way round: the head sat at
+            // x=1 with the body AHEAD of it (x 2..4), so the initial
+            // rightward crawl ran into its own neck and the game ended the
+            // moment the first step fired unless the player instantly turned.
+            for (int i = 1; i <= 4; i++) body.addFirst(new int[] {i, cy});
             dirX = 1; dirY = 0; pendX = 1; pendY = 0;
             stepT = 0; stepLen = 0.115f; score = 0; over = false;
             placeFood();
@@ -87,6 +97,12 @@ public final class Apps {
 
         /** Best score reached this session (MineOS stores it between runs). */
         public int getBest() { return best; }
+
+        // ---- QA accessors (headless: com.mineclone.qa.R3D drives these) ----
+        public int qaScore() { return score; }
+        public int qaLength() { return body.size(); }
+        public int[] qaHead() { int[] h = body.peekFirst(); return new int[] {h[0], h[1]}; }
+        public boolean qaDead() { return over; }
 
         @Override public void handleInput(Input in, double[] m) {
             int nx = dirX, ny = dirY;
@@ -195,6 +211,24 @@ public final class Apps {
 
         /** Wins this session (MineOS stores the tally between runs). */
         public int getBest() { return best; }
+
+        /** Same sizing the first render pass performs; MineOS calls it at
+         *  open/maximize so the paddle answers keys + mouse from frame 1. */
+        @Override public void onResize(float w, float h) {
+            if (!started || Math.abs(w - this.w) > 1 || Math.abs(h - this.h) > 1) {
+                this.w = w; this.h = h;
+                started = true;
+                py = h / 2f; cy = h / 2f;
+                if (!over) serve(rng.nextBoolean() ? -1 : 1);
+            }
+        }
+
+        // ---- QA accessors (headless: com.mineclone.qa.R3D drives these) ----
+        public boolean qaStarted() { return started; }
+        public float qaPaddleY() { return py; }
+        public int qaPlayerScore() { return ps; }
+        public int qaCpuScore() { return cs2; }
+        public boolean qaOver() { return over; }
 
         private void serve(int toward) {
             ballX = w / 2f; ballY = h / 2f;
@@ -316,6 +350,9 @@ public final class Apps {
 
         @Override public String title() { return "Notepad"; }
         @Override public String badge() { return ""; }
+
+        /** QA: the current buffer (headless typing assertions). */
+        public String qaText() { return text.toString(); }
 
         @Override public void handleInput(Input in, double[] m) {
             String chars = in.drainChars();
@@ -456,6 +493,12 @@ public final class Apps {
 
         /** Best score reached this session (MineOS stores it between runs). */
         public int getBest() { return best; }
+
+        // ---- QA accessors (headless: com.mineclone.qa.R3D drives these) ----
+        public int qaScore() { return score; }
+        public int qaTile(int x, int y) { return t[y][x]; }
+        public void qaSetTile(int x, int y, int v) { t[y][x] = v; }
+        public boolean qaOver() { return over; }
 
         @Override public void handleInput(Input in, double[] m) {
             if (over) {

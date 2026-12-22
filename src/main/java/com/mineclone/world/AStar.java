@@ -110,18 +110,25 @@ public final class AStar {
         return path;
     }
 
-    /** Octile heuristic on the horizontal plane, +1 per vertical step. */
+    /** Octile heuristic on the horizontal plane, +1 per vertical step.
+     *  B1: the old "dx+dz-0.59" formula OVERESTIMATED diagonal cost
+     *  (dx=dz=10 gave 19.41 vs the true 14.0), which bent paths toward
+     *  straight lines. The proper octile formula is admissible. */
     private static double heuristic(int x, int y, int z, int tx, int ty, int tz) {
         int dx = Math.abs(x - tx), dz = Math.abs(z - tz);
         int dy = Math.abs(y - ty);
-        double h = (dx + dz) + (dx > 0 && dz > 0 ? -0.59 : 0); // octile-ish
+        double h = Math.max(dx, dz) + 0.41 * Math.min(dx, dz);
         return h + dy;
     }
 
-    /** Walkable cell: floor solid below, two air (non-solid) cells above. */
+    /** Walkable cell: floor solid below, two air (non-solid) cells above.
+     *  B2: fluids (water/lava) are NOT walkable - the old check treated an
+     *  ocean surface as ground and planned routes straight across the sea. */
     private static boolean walkable(World w, int x, int y, int z) {
         if (!w.isSolid(x, y - 1, z)) return false;
         if (w.isSolid(x, y, z)) return false;
+        if (Block.isFluid(w.getBlock(x, y, z))) return false;
+        if (Block.isFluid(w.getBlock(x, y + 1, z))) return false;
         return !w.isSolid(x, y + 1, z);
     }
 

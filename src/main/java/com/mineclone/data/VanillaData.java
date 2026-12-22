@@ -17,9 +17,10 @@ import java.util.concurrent.ThreadLocalRandom;
  * advancements) loaded from resources/data/*.json. Everything is static;
  * the game only ever talks to this class.
  *
- * Id conventions: block ids live at 0..159 plus the new deepslate family
- * 223..238; non-block item ids at 160..222 plus the food/tool wave
- * 239..253. Ids are normalized through (id & 0xFF) so signed bytes work.
+ * Id conventions: block ids live at 0..159 plus the 223..238 deepslate
+ * family and the W1 extended wave (256..275); non-block item ids at
+ * 160..222, reclaimed slots, and the W1 wave (300+). Ids are plain ints
+ * since W1 (the old signed-byte masks are gone).
  */
 public final class VanillaData {
     static {
@@ -33,7 +34,7 @@ public final class VanillaData {
 
     /** True when the block id is in the given vanilla-style block tag
      *  (e.g. "mineable/pickaxe", "needs_iron_tool"). */
-    public static boolean inBlockTag(byte blockId, String tag) {
+    public static boolean inBlockTag(int blockId, String tag) {
         return Tags.blockIn(blockId, tag);
     }
 
@@ -43,7 +44,7 @@ public final class VanillaData {
     }
 
     /** Harvest tier a block requires: 0 none/hand, 1 stone, 2 iron, 3 diamond. */
-    public static int requiredTier(byte blockId) {
+    public static int requiredTier(int blockId) {
         return Tags.harvestTier(blockId);
     }
 
@@ -53,7 +54,7 @@ public final class VanillaData {
      * better. heldItemId is a block id (<160) or item id (>=160); hand/AIR
      * is -1 or 0.
      */
-    public static boolean canHarvest(int heldItemId, byte blockId) {
+    public static boolean canHarvest(int heldItemId, int blockId) {
         int tier = requiredTier(blockId);
         if (tier == 0) return true;                 // everything else drops by hand
         Tags.Tool tool = Tags.tool(heldItemId);
@@ -65,7 +66,7 @@ public final class VanillaData {
      * otherwise the vanilla tier speed (wood 2, stone 4, iron 6, gold 12,
      * diamond 8).
      */
-    public static float toolSpeed(int heldItemId, byte blockId) {
+    public static float toolSpeed(int heldItemId, int blockId) {
         Tags.Tool tool = Tags.tool(heldItemId);
         if (tool == null) return 1f;
         String blockClass = Tags.mineClass(blockId);
@@ -87,17 +88,17 @@ public final class VanillaData {
     // ---- furnace ------------------------------------------------------------------
 
     /** Smelter output id for an input id, or Block.AIR when not smeltable. */
-    public static byte smeltResult(byte inputId) {
+    public static int smeltResult(int inputId) {
         return Recipes.smeltResult(inputId);
     }
 
     /** Items produced per smelt operation (0 when not smeltable). */
-    public static int smeltCount(byte inputId) {
+    public static int smeltCount(int inputId) {
         return Recipes.smeltCount(inputId);
     }
 
     /** Seconds of burn time a fuel item provides (0 = not fuel). */
-    public static float fuelSeconds(byte fuelId) {
+    public static float fuelSeconds(int fuelId) {
         return Recipes.fuelSeconds(fuelId);
     }
 
@@ -107,7 +108,7 @@ public final class VanillaData {
      * Vanilla block drops with fortune / silk touch / shears. Blocks
      * without a loot rule drop themselves; rules may drop nothing.
      */
-    public static List<ItemStack> blockDrops(byte blockId, int fortune, boolean silk,
+    public static List<ItemStack> blockDrops(int blockId, int fortune, boolean silk,
                                              boolean shears) {
         return Loot.blockDrops(blockId, fortune, silk, shears, ThreadLocalRandom.current());
     }
@@ -126,15 +127,16 @@ public final class VanillaData {
     // ---- stack sizes --------------------------------------------------------------------
 
     /**
-     * Vanilla max stack size: tools/armor/bow/shears/flint_and_steel/bucket
+     * Vanilla max stack size: tools/armor/bow/shears/flint_and_steel
      * don't stack, everything else falls back to the item registry
-     * (64 for most, 16 for eggs/snowballs/ender pearls).
+     * (64 for most, 16 for eggs/snowballs/ender pearls/buckets - B4:
+     * the bucket stack now comes from the registry, whose 16 no longer
+     * gets overridden by a duplicated table).
      */
     public static int maxStack(int itemId) {
-        int u = itemId & 0xFF;
-        if (u == 0) return 64;
-        if (u >= 251 && u <= 253) return 1;         // shears, flint & steel, bucket
-        return com.mineclone.inventory.Items.maxStack((byte) u);
+        if (itemId == 0) return 64;
+        if (itemId == 251 || itemId == 252) return 1;   // shears, flint & steel
+        return com.mineclone.inventory.Items.maxStack(itemId);
     }
 
     // ---- vanilla registry names (debug / completeness display) -------------------------
@@ -173,8 +175,8 @@ public final class VanillaData {
      * (null = no counterpart, e.g. the Computer).
      */
     public static String vanillaBlockName(int blockId) {
-        int u = blockId & 0xFF;
-        if (u >= Block.ALL.length || Block.ALL[u] == null) return null;
+        int u = blockId;
+        if (u < 0 || u >= Block.ALL.length || Block.ALL[u] == null) return null;
         String cached = VANILLA_NAMES.get(u);
         if (cached != null) return cached.isEmpty() ? null : cached;
         String name = resolveVanillaName(u, Block.ALL[u].name);
@@ -258,13 +260,13 @@ public final class VanillaData {
     }
 
     /** Feeds the "place X" triggers (farmland / crops). */
-    public static void onBlockPlaced(byte blockId) {
+    public static void onBlockPlaced(int blockId) {
         Advancements.place(blockId);
     }
 
     /** Mining hook - no batch-1 advancement keys off block mining, kept for
      *  future "mine X" triggers (deliberately NOT routed to place triggers). */
-    public static void onBlockMined(byte blockId) {
+    public static void onBlockMined(int blockId) {
         // no trigger in this batch consumes mining events
     }
 
@@ -303,5 +305,39 @@ public final class VanillaData {
     /** Clears advancement progress and pending toasts (new world). */
     public static void resetForNewWorld() {
         Advancements.reset();
+    }
+
+    // ---- R3 manual triggers (R3-D) -----------------------------------------------------
+
+    /**
+     * Completes an advancement by its data key ("r3/musician", "r3/seasons",
+     * "r3/equestrian", ...) regardless of the JSON trigger list. Called by
+     * the systems that own the gameplay (MusicBlocks, MobSpawns taming, the
+     * brush completion, elytra glide tracking...).
+     */
+    public static void triggerAdvancement(String key) {
+        Advancements.trigger(key);
+    }
+
+    /** Reports a season name the player is experiencing (Season Traveler). */
+    public static void noteSeason(String seasonName) {
+        Advancements.noteSeason(seasonName);
+    }
+
+    // ---- QA (com.mineclone.qa.R3D) -----------------------------------------------------
+
+    /** QA: whether an advancement key is completed. */
+    public static boolean advancementDoneForTest(String key) {
+        return Advancements.doneForTest(key);
+    }
+
+    /** QA: number of parsed r3/* advancement definitions. */
+    public static int r3AdvancementCountForTest() {
+        return Advancements.r3DefCountForTest();
+    }
+
+    /** QA: forgets one completion so a trigger can be re-verified. */
+    public static void uncompleteAdvancementForTest(String key) {
+        Advancements.uncompleteForTest(key);
     }
 }

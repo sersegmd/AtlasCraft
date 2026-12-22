@@ -4,6 +4,7 @@ import com.mineclone.Config;
 import com.mineclone.util.Noise;
 
 import java.util.Random;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Deterministic world generator - TerraForged (reterraforged) adapted pipeline
@@ -57,14 +58,58 @@ public final class WorldGen {
      *  level - village water no longer sits on hillsides). */
     public static final int GENERATOR_VERSION = 7;
 
+    // ---- World types ---------------------------------------------------------
+
+    /** Normal generator (climate terrain, caves, villages, ...). */
+    public static final String TYPE_DEFAULT = "default";
+    /** Flat generator: bedrock + 3 dirt layers + grass top, nothing else
+     *  grows/carves. */
+    public static final String TYPE_FLAT = "flat";
+
+    /** Surface height of a flat world (the grass block layer). y=0 is
+     *  bedrock, y = 1..3 are dirt and y = FLAT_SURFACE is the grass top, so
+     *  heightAt() reports 4 and players spawn right on top of the lawn. */
+    public static final int FLAT_SURFACE = 4;
+
     private final Noise noise;
     private final Caves caves;
     private final long seed;
+    /** "default" (terrain) or "flat" (bedrock + dirt + grass slab). */
+    private final String worldType;
+
+    // ---- TEMP PROFILING HOOKS (removed before ship) ------------------------
+    public static volatile boolean PROF = false;
+    public static long P_WIN, P_BIOME, P_FUNNEL, P_BODY, P_CAVES, P_DECOR;
+    public static long N_RAW, N_HEIGHT, N_WORLEY, N_ENTR;
+    public static long RAW_HIT, RAW_MISS, H_HIT, H_MISS, SYNC_NANOS;
+    public static long T_RAW, T_HEIGHT, T_HBLUR;
+    public static void profReset() {
+        P_WIN = P_BIOME = P_FUNNEL = P_BODY = P_CAVES = P_DECOR = 0;
+        N_RAW = N_HEIGHT = N_WORLEY = N_ENTR = 0;
+        RAW_HIT = RAW_MISS = H_HIT = H_MISS = SYNC_NANOS = 0;
+        T_RAW = T_HEIGHT = T_HBLUR = 0;
+    }
+    // ---- end TEMP PROFILING ------------------------------------------------
 
     public WorldGen(long seed) {
+        this(seed, TYPE_DEFAULT);
+    }
+
+    public WorldGen(long seed, String worldType) {
         this.seed = seed;
+        this.worldType = (worldType == null || worldType.isBlank())
+                ? TYPE_DEFAULT : worldType;
         this.noise = new Noise(seed);
         this.caves = new Caves(seed);
+    }
+
+    /** The generator kind this world uses ("default" or "flat"). */
+    public String worldType() {
+        return worldType;
+    }
+
+    public boolean isFlat() {
+        return TYPE_FLAT.equals(worldType);
     }
 
     public long seed() {
@@ -184,8 +229,17 @@ public final class WorldGen {
 
     /** Jittered Worley lookup: edge = 1 - d1/d2 of the two nearest cell
      *  points (EUCLIDEAN, 3x3 cell neighbourhood), plus the nearest cell id
-     *  (NoiseUtil.cell / WorleyEdge, ANALYSIS_4 R6/R8). */
+     *  (NoiseUtil.cell / WorleyEdge, ANALYSIS_4 R6/R8).
+     *  PERF: returns a per-thread scratch object - every caller consumes the
+     *  result immediately (edge/id copied into locals) before the next
+     *  worleyEdge call on the same thread, so reuse is safe and the old
+     *  per-call allocation is gone. */
+    private static final ThreadLocal<Worley> WORLEY_SCRATCH =
+            ThreadLocal.withInitial(Worley::new);
+
     private Worley worleyEdge(double x, double z, double size, double jitter, long salt) {
+        if (PROF) N_WORLEY++;
+        Worley w = WORLEY_SCRATCH.get();
         int cx = (int) Math.floor(x / size);
         int cz = (int) Math.floor(z / size);
         double d1 = Double.MAX_VALUE, d2 = Double.MAX_VALUE;
@@ -215,10 +269,10 @@ public final class WorldGen {
                 }
             }
         }
-        Worley w = new Worley();
-        w.edge = d2 > 1e-9 ? Math.max(0.0, 1.0 - d1 / d2) : 0.0;
-        w.id = id;
-        return w;
+        Worley w2 = w;
+        w2.edge = d2 > 1e-9 ? Math.max(0.0, 1.0 - d1 / d2) : 0.0;
+        w2.id = id;
+        return w2;
     }
 
     // ------------------------------------------------------------------------
@@ -456,6 +510,7 @@ public final class WorldGen {
     // ------------------------------------------------------------------------
 
     private Col rawColumn(int x, int z) {
+        if (PROF) N_RAW++;
         final int sea = Config.SEA_LEVEL;
 
         double cont = continent(x, z);
@@ -464,20 +519,34 @@ public final class WorldGen {
         double regEdge = Math.pow(clamp01(reg.edge / 0.55), 1.5);
         int kind = pickKind(reg.id);
 
-        // land = RegionLerper: border plains blended toward the region terrain
-        double land = lerp(plainsShape(x, z), regionShape(kind, x, z), regEdge);
-        if (kind == K_BADLANDS || kind == K_PLATEAU) {
-            land = Math.max(land, -1.0);   // mesa country never dips under water
-        }
-
-        // mountain chain blend (min 0.3, max 0.8 window, Heightmap.java:271)
+        // mountain chain blend (min 0.3, max 0.8 window, Heightmap.java:271).
+        // The mountain FACTOR is part of the stored column context (blur
+        // strength + biome lookup), so it is always evaluated; only the
+        // mountain SHAPE term is skipped when its result is provably unused
+        // (deep ocean: the land term of the height blend is multiplied by 0).
         double mountain = 0.0;
         double chain = chainEdge(x, z);
         if (chain > 0.26) {
-            double m1 = mountainShape(x, z);
             mountain = smoothstep(0.3, 0.8, chain);
-            // mountains replace the land shape inside chains (R9/R8 blend)
-            land = lerp(land, m1 * AMP_MOUNTAINS, mountain);
+        }
+
+        // land = RegionLerper: border plains blended toward the region terrain.
+        // PERF: below the deep-ocean control point the land shape cancels
+        // exactly (the ocean/land lerp factor is smoothstep(...)=0), so the
+        // whole land + mountain shape stack is skipped for those columns.
+        // Identical output: lerp(oceanH, land, 0) == oceanH bit-for-bit.
+        double land;
+        if (cont >= CONT_DEEP) {
+            land = lerp(plainsShape(x, z), regionShape(kind, x, z), regEdge);
+            if (kind == K_BADLANDS || kind == K_PLATEAU) {
+                land = Math.max(land, -1.0);   // mesa country never dips under water
+            }
+            if (chain > 0.26) {
+                // mountains replace the land shape inside chains (R9/R8 blend)
+                land = lerp(land, mountainShape(x, z) * AMP_MOUNTAINS, mountain);
+            }
+        } else {
+            land = -2.0;
         }
 
         // oceans -> land (R7): oceans lerp by edge, land blended in 0.25..0.45
@@ -539,7 +608,8 @@ public final class WorldGen {
     // ------------------------------------------------------------------------
 
     /** Temperature bands: -1 frozen .. +1 hot. */
-    private double temperature(int x, int z) {
+    /** Climate temperature (-1 cold .. +1 hot); public for R3-C Seasons. */
+    public double temperature(int x, int z) {
         return noise.fbm2(x * 0.0016 + 133.7, z * 0.0016 - 71.3, 3, 2.0, 0.5);
     }
 
@@ -609,6 +679,7 @@ public final class WorldGen {
 
     /** Climate-driven biome lookup. Pure and deterministic across chunks. */
     public Biome biomeAt(int x, int z) {
+        if (isFlat()) return Biome.PLAINS;
         Col ctx = cachedRaw(x, z);
         int h = heightAt(x, z);
         return biomeOf(ctx, h, temperature(x, z), humidity(x, z));
@@ -619,16 +690,32 @@ public final class WorldGen {
     // ------------------------------------------------------------------------
 
     /** Terrain surface height (topmost solid block) at a column. Pure.
-     *  Applies the radius-2 smoothing kernel over the raw column stack so
+     *  Flat worlds return the grass top layer (FLAT_SURFACE), so spawn
+     *  helpers and the panorama land the player on it. Applies the
+     *  radius-2 smoothing kernel over the raw column stack so
      *  the result matches the heights generate() writes into chunks. */
     public int heightAt(int x, int z) {
-        Long key = colKey(x, z);
-        Integer cached;
-        synchronized (hCache) {
-            cached = hCache.get(key);
+        long _t0 = PROF ? System.nanoTime() : 0;
+        if (isFlat()) { if (PROF) T_HEIGHT += System.nanoTime() - _t0; return FLAT_SURFACE; }
+        long stored = colKey(x, z) ^ KEY_DISPLACE;
+        ReentrantLock lk = stripeLocks[stripeOf(stored)];
+        if (PROF) N_HEIGHT++;
+        long _s0 = PROF ? System.nanoTime() : 0;
+        lk.lock();
+        try {
+            int i = findEntry(stored);
+            if (i >= 0 && colH[i] >= 0) {
+                if (PROF) { SYNC_NANOS += System.nanoTime() - _s0; H_HIT++; T_HEIGHT += System.nanoTime() - _t0; }
+                return colH[i];
+            }
+        } finally {
+            lk.unlock();
         }
-        if (cached != null) return cached;
+        if (PROF) SYNC_NANOS += System.nanoTime() - _s0;
 
+        // compute outside the stripe lock (the blur probes neighbour stripes;
+        // a stripe critical section must never nest another cache op)
+        long _b0 = PROF ? System.nanoTime() : 0;
         Col ctr = cachedRaw(x, z);
         double sum = 0, wsum = 0;
         for (int dz = -2; dz <= 2; dz++) {
@@ -643,10 +730,8 @@ public final class WorldGen {
         }
         double hv = ctr.h - (ctr.h - sum / wsum) * SMOOTH_RATE * blurMod(ctr);
         int h = finalizeHeight(ctr, hv);
-        synchronized (hCache) {
-            if (hCache.size() > 30000) hCache.clear();
-            hCache.put(key, h);
-        }
+        storeEntry(stored, ctr, h);
+        if (PROF) { T_HEIGHT += System.nanoTime() - _t0; T_HBLUR += System.nanoTime() - _b0; }
         return h;
     }
 
@@ -663,21 +748,195 @@ public final class WorldGen {
         return ((long) x << 32) | (z & 0xFFFFFFFFL);
     }
 
-    private final java.util.HashMap<Long, Col> rawCache = new java.util.HashMap<>();
-    private final java.util.HashMap<Long, Integer> hCache = new java.util.HashMap<>();
+    // ---- Fast shared column cache -------------------------------------------
+    //  Merged raw-column + final-height cache. Replaces the old pair of
+    //  synchronized HashMap<Long,...> instances that sat on the hot funnel /
+    //  blur path (boxing + one global monitor cost ~3 ms per chunk). The
+    //  values are the same pure per-column results; the container is flat
+    //  open-addressed arrays keyed on primitive longs with per-stripe locks
+    //  (no boxing, no global monitor, ~10x cheaper probes, several times
+    //  more capacity so cross-chunk margin reuse survives much longer).
+    //
+    //  Layout: 64 stripes, each owning a contiguous power-of-two segment of
+    //  the arrays. A key maps to exactly one stripe (mix of the stored key);
+    //  every probe of that key holds the stripe's lock, so probe/insert/
+    //  resize are always properly synchronized. Entries: keys[i] = raw column
+    //  key XOR KEY_DISPLACE (never 0 for a live entry, so 0 = empty slot),
+    //  colVals[i] = the raw Col, colH[i] = final height or -1 when unknown.
+    //  Heights are a pure function of raw neighbours, so concurrent
+    //  duplicate computation is harmless (same value written twice).
+    private static final long KEY_DISPLACE = 0x68E31A94C247C851L;  // preimage x=0x68E31A94 (>2^30): unreachable
+    private static final int STRIPES = 64;            // power of two
+    private static final int STRIPE_MASK = STRIPES - 1;
+    private static final int SEG_MIN = 1024;          // slots per stripe (start)
+    private static final int SEG_MAX = 4096;          // growth ceiling (~183k entries)
+
+    private long[] cKey = new long[STRIPES * SEG_MIN];
+    private Col[] cCol = new Col[STRIPES * SEG_MIN];
+    private int[] colH = new int[STRIPES * SEG_MIN];
+    private final java.util.concurrent.locks.ReentrantLock[] stripeLocks =
+            new java.util.concurrent.locks.ReentrantLock[STRIPES];
+    {
+        for (int i = 0; i < STRIPES; i++) stripeLocks[i] = new java.util.concurrent.locks.ReentrantLock();
+        java.util.Arrays.fill(colH, -1);
+    }
+
+    private static int stripeOf(long stored) {
+        long h = stored * 0x9E3779B97F4A7C15L;
+        h ^= h >>> 29;
+        h *= 0xBF58476D1CE4E5B9L;
+        h ^= h >>> 32;
+        return (int) h & STRIPE_MASK;
+    }
+
+    /** Index of the slot holding {@code stored}, or -1. Caller holds the stripe lock. */
+    private int findEntry(long stored) {
+        int seg = cKey.length / STRIPES;
+        int base = stripeOf(stored) * seg;
+        int j = base + probeScatter(stored, seg);
+        for (int k = 0; k < seg; k++) {
+            long kj = cKey[j];
+            if (kj == stored) return j;
+            if (kj == 0) return -1;      // linear probe hits empty: not present
+            if (++j == base + seg) j = base;
+        }
+        return -1;
+    }
+
+    /** Match slot, else the first empty slot in the segment, else -1 (full). */
+    private int findSlotOrEmpty(long stored) {
+        int seg = cKey.length / STRIPES;
+        int base = stripeOf(stored) * seg;
+        int j = base + probeScatter(stored, seg);
+        int empty = -1;
+        for (int k = 0; k < seg; k++) {
+            long kj = cKey[j];
+            if (kj == stored) return j;
+            if (kj == 0 && empty < 0) empty = j;
+            if (++j == base + seg) j = base;
+        }
+        return empty;
+    }
+
+    private static int probeScatter(long keyHash, int seg) {
+        long h = keyHash * 0x9E3779B97F4A7C15L;
+        h ^= h >>> 27;
+        return (int) (h >>> 16) & (seg - 1);
+    }
+
+    /**
+     * Inserts (or refreshes) the cache entry for a column: key, raw Col and
+     * final height (pass -1 to leave an existing height untouched). Grows or
+     * clears the table when the key's segment is saturated. Caller must NOT
+     * hold any stripe lock (growth locks all stripes).
+     */
+    private void storeEntry(long stored, Col col, int height) {
+        ReentrantLock lk = stripeLocks[stripeOf(stored)];
+        lk.lock();
+        try {
+            int i = findSlotOrEmpty(stored);
+            if (i >= 0) {
+                if (cKey[i] == 0) {
+                    cKey[i] = stored;
+                    cCol[i] = col;
+                } else if (cCol[i] == null) {
+                    cCol[i] = col;
+                }
+                if (height >= 0) colH[i] = height;
+                return;
+            }
+        } finally {
+            lk.unlock();
+        }
+        // segment saturated: grow once, else clear (same wholesale policy as
+        // the old caches; a clear never changes results, only recomputes)
+        if (cKey.length / STRIPES < SEG_MAX) {
+            growTable();
+        } else {
+            clearTable();
+        }
+        lk.lock();
+        try {
+            int i = findSlotOrEmpty(stored);
+            if (i >= 0) {
+                if (cKey[i] == 0) {
+                    cKey[i] = stored;
+                    cCol[i] = col;
+                } else if (cCol[i] == null) {
+                    cCol[i] = col;
+                }
+                if (height >= 0) colH[i] = height;
+            }
+        } finally {
+            lk.unlock();
+        }
+    }
+
+    /** Rebuilds the arrays at double capacity holding every stripe lock. */
+    private void growTable() {
+        for (ReentrantLock lk : stripeLocks) lk.lock();
+        try {
+            int oldSeg = cKey.length / STRIPES;
+            int newSeg = oldSeg * 2;
+            if (newSeg > SEG_MAX) return;
+            long[] nKey = new long[STRIPES * newSeg];
+            Col[] nCol = new Col[STRIPES * newSeg];
+            int[] nH = new int[STRIPES * newSeg];
+            java.util.Arrays.fill(nH, -1);
+            for (int s = 0; s < STRIPES; s++) {
+                int base = s * oldSeg;
+                for (int k = 0; k < oldSeg; k++) {
+                    long stored = cKey[base + k];
+                    if (stored == 0) continue;
+                    int seg2 = newSeg;
+                    int base2 = s * seg2;
+                    int j = base2 + probeScatter(stored, seg2);
+                    while (nKey[j] != 0) {
+                        if (++j == base2 + seg2) j = base2;
+                    }
+                    nKey[j] = stored;
+                    nCol[j] = cCol[base + k];
+                    nH[j] = colH[base + k];
+                }
+            }
+            cKey = nKey; cCol = nCol; colH = nH;
+        } finally {
+            for (int i = STRIPES - 1; i >= 0; i--) stripeLocks[i].unlock();
+        }
+    }
+
+    /** Wholesale cache reset holding every stripe lock (rare; pure recompute). */
+    private void clearTable() {
+        for (ReentrantLock lk : stripeLocks) lk.lock();
+        try {
+            java.util.Arrays.fill(cKey, 0L);
+            java.util.Arrays.fill(cCol, null);
+            java.util.Arrays.fill(colH, -1);
+        } finally {
+            for (int i = STRIPES - 1; i >= 0; i--) stripeLocks[i].unlock();
+        }
+    }
 
     /** Cached raw column (pure value; shared read-only across gen threads). */
     private Col cachedRaw(int x, int z) {
-        Long key = colKey(x, z);
-        synchronized (rawCache) {
-            Col col = rawCache.get(key);
-            if (col != null) return col;
+        long _t0 = PROF ? System.nanoTime() : 0;
+        long stored = colKey(x, z) ^ KEY_DISPLACE;
+        ReentrantLock lk = stripeLocks[stripeOf(stored)];
+        long _s0 = PROF ? System.nanoTime() : 0;
+        lk.lock();
+        try {
+            int i = findEntry(stored);
+            if (i >= 0 && cCol[i] != null) {
+                if (PROF) { SYNC_NANOS += System.nanoTime() - _s0; RAW_HIT++; T_RAW += System.nanoTime() - _t0; }
+                return cCol[i];
+            }
+        } finally {
+            lk.unlock();
         }
+        if (PROF) SYNC_NANOS += System.nanoTime() - _s0;
         Col col = rawColumn(x, z);
-        synchronized (rawCache) {
-            if (rawCache.size() > 20000) rawCache.clear();
-            rawCache.put(key, col);
-        }
+        storeEntry(stored, col, -1);
+        if (PROF) { RAW_MISS++; T_RAW += System.nanoTime() - _t0; }
         return col;
     }
 
@@ -692,10 +951,14 @@ public final class WorldGen {
      *  Pure global function, used for chunk columns AND the margin funnel
      *  list, so winding tubes carve identically from both sides of a border. */
     private boolean entranceMaskAt(int wx, int wz) {
+        if (PROF) N_ENTR++;
         Col ctx = cachedRaw(wx, wz);
-        int h = heightAt(wx, wz);
         int sea = Config.SEA_LEVEL;
-        if (ctx.cont <= CONT_BEACH || h <= sea + 1) return false;
+        // gate order mirrors the original short-circuit OR (cont first) so
+        // heightAt (a 25-column blur) only runs for columns that pass it
+        if (ctx.cont <= CONT_BEACH) return false;
+        int h = heightAt(wx, wz);
+        if (h <= sea + 1) return false;
         for (int dz = -2; dz <= 2; dz++) {
             for (int dx = -2; dx <= 2; dx++) {
                 if (heightAt(wx + dx, wz + dz) <= sea + 1) return false;
@@ -706,6 +969,7 @@ public final class WorldGen {
 
     /** QA/self-test hook: public entrance mask (see entranceMaskAt). */
     public boolean isEntranceColumn(int x, int z) {
+        if (isFlat()) return false;   // flat worlds have no caves at all
         return entranceMaskAt(x, z);
     }
     /** Test-harness accessor for cachedRaw (package-private). */
@@ -731,14 +995,44 @@ public final class WorldGen {
         return (int) Math.floorMod(h, bound);
     }
 
+    /**
+     * Flat world type: y=0 bedrock, y=1..3 dirt, y=FLAT_SURFACE (4) grass,
+     * air above. No water, caves, ores, trees, villages or decorations of
+     * any kind - the classic superflat slab, perfectly level.
+     */
+    private void generateFlat(Chunk c) {
+        short[] b = c.blocks;   // W1: widened cells
+        final int AREA = Chunk.SIZE * Chunk.SIZE;
+        // bedrock floor
+        for (int i = 0; i < AREA; i++) b[i] = Block.BEDROCK;
+        // three dirt layers under the grass
+        for (int y = 1; y < FLAT_SURFACE; y++) {
+            int base = y * AREA;
+            for (int i = 0; i < AREA; i++) b[base + i] = Block.DIRT;
+        }
+        // grass top: the same surface block the default terrain places
+        int base = FLAT_SURFACE * AREA;
+        for (int i = 0; i < AREA; i++) b[base + i] = Block.GRASS;
+        // everything above stays air (chunks start zeroed).
+        // Light + maxSolidY are computed by the caller, same contract as the
+        // normal generate() path - the content-top hint keeps that caller
+        // scan (and the light sky fill) at the tiny flat-world height.
+        c.maxSolidY = FLAT_SURFACE;
+    }
+
     /** Fills an entire chunk with terrain, caves, ores, biome surface and plants. */
     public void generate(Chunk c) {
+        if (isFlat()) {
+            generateFlat(c);
+            return;
+        }
         final int sea = Config.SEA_LEVEL;
         final int W = Chunk.SIZE;
         final int M = 4;                       // blur/guard margin around the chunk
         final int WW = W + 2 * M;
-        byte[] b = c.blocks;
+        short[] b = c.blocks;   // W1: widened cells
 
+        long _t0 = PROF ? System.nanoTime() : 0;
         // pass 1: raw column stack for the chunk + margin, then the radius-2
         // smoothing blur into the 16x16 final heights (R12; identical math to
         // heightAt so structures and QA see the same terrain)
@@ -771,6 +1065,8 @@ public final class WorldGen {
             }
         }
 
+        if (PROF) P_WIN += System.nanoTime() - _t0;
+        long _t1 = PROF ? System.nanoTime() : 0;
         // pass 1.5: biome + cave gate context per column
         Biome[] biomes = new Biome[W * W];
         float[] temps = new float[W * W];
@@ -793,18 +1089,36 @@ public final class WorldGen {
         // to ~13 blocks, so funnel columns just outside this chunk still lay
         // their segments here, and both sides of a border carve identical
         // segments (the mask + tube math are pure global functions)
+        if (PROF) P_BIOME += System.nanoTime() - _t1;
+        long _t2 = PROF ? System.nanoTime() : 0;
         final int FM = 14;
         java.util.List<int[]> funnelList = new java.util.ArrayList<>();
         for (int wz = c.worldZ - FM; wz < c.worldZ + W + FM; wz++) {
             for (int wx = c.worldX - FM; wx < c.worldX + W + FM; wx++) {
-                if (!entranceMaskAt(wx, wz)) continue;
+                // inlined entranceMaskAt (same gates in the same order) so the
+                // ctx/height reads are not repeated for accepted columns
                 Col ctx = cachedRaw(wx, wz);
+                if (ctx.cont <= CONT_BEACH) continue;
                 int fh = heightAt(wx, wz);
+                if (fh <= sea + 1) continue;
+                boolean water = false;
+                for (int dz = -2; dz <= 2 && !water; dz++) {
+                    for (int dx = -2; dx <= 2; dx++) {
+                        if (heightAt(wx + dx, wz + dz) <= sea + 1) {
+                            water = true;
+                            break;
+                        }
+                    }
+                }
+                if (water) continue;
                 float boost = entranceBoost(ctx, fh);
+                if (!caves.isEntranceColumn(wx, wz, fh, boost)) continue;
                 funnelList.add(new int[] {wx, wz, fh, Math.round(boost * 1000f)});
             }
         }
         int[][] funnels = funnelList.toArray(new int[0][]);
+        if (PROF) P_FUNNEL += System.nanoTime() - _t2;
+        long _t3 = PROF ? System.nanoTime() : 0;
 
         // pass 2: terrain body (bedrock, biome surface, strata, water)
         for (int lz = 0; lz < W; lz++) {
@@ -830,7 +1144,7 @@ public final class WorldGen {
 
                 int fillTo = Math.max(h, sea);
                 for (int y = 0; y <= fillTo; y++) {
-                    byte id = Block.AIR;
+                    int id = Block.AIR;
                     if (y <= 2 && isBedrockLayer(wx, y, wz)) {
                         id = Block.BEDROCK;                       // spec: bottom bedrock
                     } else if (y <= h) {
@@ -846,33 +1160,71 @@ public final class WorldGen {
                         id = waterColumn(biome, wx, y, wz);
                     }
                     if (id != Block.AIR) {
-                        b[Chunk.index(lx, y, lz)] = id;
+                        b[Chunk.index(lx, y, lz)] = (short) id;
                     }
                 }
             }
         }
 
+        if (PROF) P_BODY += System.nanoTime() - _t3;
+        long _t4 = PROF ? System.nanoTime() : 0;
         // pass 3: vanilla cave suite (cheese deep caverns, spaghetti tunnels
         // and worms, noodle caves, winding entrance tubes, lava lakes).
         // Funnel openings appear ONLY on the gated dry-land mask columns.
-        caves.carve(c, b, heights, funnels);
+        caves.carve(c, b, heights, funnels);   // W1: b is short[]
+        carveRavines(c, b, heights);           // R3-C: tall surface canyons
+        if (PROF) P_CAVES += System.nanoTime() - _t4;
+        long _t5 = PROF ? System.nanoTime() : 0;
 
         // pass 4: decoration and underground features. Trees and plants check
         // the (possibly carved) surface themselves, so natural entrance holes
         // stay open. Ore veins run after carving so cave walls expose fresh
         // ore faces. Villages stay last: they clear their footprint.
+        int structTop = -1;
         plantTrees(c, b, heights, biomes);
         plantGroundDecor(c, b, heights, biomes);
         buildRuins(c, b, heights, biomes);
+        buildBeeNests(c, b, heights, biomes);       // R3-C: hives on trees
+        buildMineshafts(c, b);                      // R3-C: rail corridors
+        structTop = Math.max(structTop,
+                buildDesertTemple(c, b, heights));  // R3-C: sandstone pyramid
+        structTop = Math.max(structTop,
+                buildShipwreck(c, b, heights, biomes)); // R3-C: ocean hulls
+        structTop = Math.max(structTop,
+                buildIcebergs(c, b, heights, biomes));  // R3-C: frozen oceans
+        structTop = Math.max(structTop,
+                buildCoralReef(c, b, heights, biomes)); // R3-C: warm reefs
+        structTop = Math.max(structTop,
+                buildCastle(c, b, heights));        // R3-C: rare strongholds
         buildMonsterRooms(c, b);    // vanilla monster_room dungeons
         placeOreVeins(c, b, heights, biomes);
-        buildVillages(c, b);
+        Village builtVillage = buildVillages(c, b);
+
+        // content-top hint for recomputeMaxSolidY: an UPPER BOUND on the
+        // highest block this generator wrote (terrain fill, +14 covers the
+        // tallest tree canopy; village roofs/lamps sit at most baseY+4/+3).
+        // The scan then starts from here instead of the world top, which
+        // cuts ~90% of the empty-sky scan after generation.
+        int top = sea;
+        for (int i = 0; i < heights.length; i++) {
+            if (heights[i] > top) top = heights[i];
+        }
+        top += 14;
+        // R3-C structures can rise above the terrain band in ocean chunks
+        // (iceberg spires, ship masts, desert temples, castle towers)
+        if (structTop > top) top = structTop + 1;
+        if (builtVillage != null && builtVillage.baseY + 8 > top) {
+            top = builtVillage.baseY + 8;
+        }
+        if (top > Chunk.HEIGHT - 1) top = Chunk.HEIGHT - 1;
+        c.maxSolidY = top;
+        if (PROF) P_DECOR += System.nanoTime() - _t5;
     }
 
     /** Stone/deepslate plus strata accents: rare regional tuff and calcite
      *  bands (R16) layered into plain stone. */
-    private byte stoneStrata(int x, int y, int z, double sRoll) {
-        byte s = stoneOrDeepslate(x, y, z);
+    private int stoneStrata(int x, int y, int z, double sRoll) {
+        int s = stoneOrDeepslate(x, y, z);
         if (s != Block.STONE) return s;
         if (sRoll < 0.16) {
             if (y >= 14 && y <= 46
@@ -895,7 +1247,7 @@ public final class WorldGen {
      * Caves.Y_DEEPSLATE_TOP (the bands come from the shared vanilla->game
      * y mapping in Caves.v2g).
      */
-    private byte stoneOrDeepslate(int x, int y, int z) {
+    private int stoneOrDeepslate(int x, int y, int z) {
         if (y < Caves.Y_DEEPSLATE_FULL) return Block.DEEPSLATE;
         if (y <= Caves.Y_DEEPSLATE_TOP) {
             double p = (Caves.Y_DEEPSLATE_TOP - y)
@@ -954,7 +1306,7 @@ public final class WorldGen {
     private static final int Y_DIRT_MAX = Caves.v2g(160);
     private static final int Y_GRAVEL_MAX = Caves.v2g(320);
 
-    private void placeOreVeins(Chunk c, byte[] b, int[] heights, Biome[] biomes) {
+    private void placeOreVeins(Chunk c, short[] b, int[] heights, Biome[] biomes) {
         Random rng = new Random(seed
                 ^ (c.cx * 0x9E3779B97F4AL) ^ (c.cz * 0xBF58476D1CE4EL) ^ 0x0EE51L);
 
@@ -1035,9 +1387,9 @@ public final class WorldGen {
      * STONE cells become {@code ore}; DEEPSLATE cells become {@code deepOre}
      * (the matching deepslate variant).
      */
-    private void vein(Random rng, Chunk c, byte[] b, int size, int tries,
+    private void vein(Random rng, Chunk c, short[] b, int size, int tries,
                       int minY, int peakY, int maxY,
-                      byte ore, byte deepOre, double discardOnAir) {
+                      int ore, int deepOre, double discardOnAir) {
         if (maxY < minY) return;
         for (int t = 0; t < tries; t++) {
             int x = rng.nextInt(Chunk.SIZE);
@@ -1070,22 +1422,22 @@ public final class WorldGen {
 
     /** Replaces one solid stone/deepslate cell with the ore, honoring the
      *  vanilla discard-on-air (buried) chance. */
-    private static void tryOreBlock(Chunk c, byte[] b, int x, int y, int z,
-                                    byte ore, byte deepOre, double discardOnAir,
+    private static void tryOreBlock(Chunk c, short[] b, int x, int y, int z,
+                                    int ore, int deepOre, double discardOnAir,
                                     Random rng) {
         int idx = Chunk.index(x, y, z);
-        byte cur = b[idx];
+        int cur = b[idx] & 0xFFFF;
         boolean stone = cur == Block.STONE;
         if (!stone && cur != Block.DEEPSLATE) return;
         if (discardOnAir > 0.0 && exposedToAir(c, b, x, y, z)
                 && rng.nextDouble() < discardOnAir) {
             return;
         }
-        b[idx] = stone ? ore : deepOre;
+        b[idx] = (short) (stone ? ore : deepOre);
     }
 
     /** True when any in-chunk neighbour of the cell is cave air / fluid. */
-    private static boolean exposedToAir(Chunk c, byte[] b, int x, int y, int z) {
+    private static boolean exposedToAir(Chunk c, short[] b, int x, int y, int z) {
         for (int k = 0; k < 6; k++) {
             int nx = x + (k == 0 ? 1 : k == 1 ? -1 : 0);
             int ny = y + (k == 2 ? 1 : k == 3 ? -1 : 0);
@@ -1094,7 +1446,7 @@ public final class WorldGen {
                     || ny < 0 || ny >= Chunk.HEIGHT) {
                 continue;   // out-of-chunk neighbours count as solid (deterministic)
             }
-            byte n = b[Chunk.index(nx, ny, nz)];
+            int n = b[Chunk.index(nx, ny, nz)] & 0xFFFF;
             if (n == Block.AIR || n == Block.WATER || n == Block.LAVA) return true;
         }
         return false;
@@ -1110,7 +1462,7 @@ public final class WorldGen {
     // surface, and walls open doorways where they touch cave air so rooms
     // join the cave network.
 
-    private void buildMonsterRooms(Chunk c, byte[] b) {
+    private void buildMonsterRooms(Chunk c, short[] b) {
         Random rng = new Random(seed
                 ^ (c.cx * 0xA5F00D1L) ^ (c.cz * 0x3C0FFEE1L) ^ 0xD00DL);
         for (int t = 0; t < 10; t++) {
@@ -1126,7 +1478,7 @@ public final class WorldGen {
     }
 
     /** Tries one monster room; returns true when it was built. */
-    private boolean tryMonsterRoom(Chunk c, byte[] b, Random rng, int yMin, int yMax) {
+    private boolean tryMonsterRoom(Chunk c, short[] b, Random rng, int yMin, int yMax) {
         if (yMax <= yMin) return false;
         int w = 5 + rng.nextInt(5);                 // 5..9 across
         int d = 5 + rng.nextInt(5);
@@ -1151,7 +1503,7 @@ public final class WorldGen {
                             || lx == ox || lx == ox + w - 1
                             || lz == oz || lz == oz + d - 1;
                     if (!shell) continue;
-                    byte cur = b[Chunk.index(lx, y, lz)];
+                    int cur = b[Chunk.index(lx, y, lz)] & 0xFFFF;
                     if (cur != Block.STONE && cur != Block.DEEPSLATE) return false;
                 }
             }
@@ -1164,17 +1516,17 @@ public final class WorldGen {
                 for (int lx = ox; lx <= x1; lx++) {
                     int idx = Chunk.index(lx, y, lz);
                     if (y == oy - 1) {
-                        b[idx] = cellHash(c.worldX + lx, y, c.worldZ + lz,
+                        b[idx] = (short) (cellHash(c.worldX + lx, y, c.worldZ + lz,
                                 seed ^ 0x44055L, 100) < 60
-                                        ? Block.MOSSY_COBBLE : Block.COBBLE;
+                                        ? Block.MOSSY_COBBLE : Block.COBBLE);
                     } else if (y == oy + hh) {
-                        b[idx] = Block.COBBLE;
+                        b[idx] = (short) Block.COBBLE;
                     } else if (lx == ox || lx == x1 || lz == oz || lz == z1) {
-                        b[idx] = cellHash(c.worldX + lx, y, c.worldZ + lz,
+                        b[idx] = (short) (cellHash(c.worldX + lx, y, c.worldZ + lz,
                                 seed ^ 0x44056L, 100) < 30
-                                        ? Block.MOSSY_COBBLE : Block.COBBLE;
+                                        ? Block.MOSSY_COBBLE : Block.COBBLE);
                     } else {
-                        b[idx] = Block.AIR;
+                        b[idx] = (short) Block.AIR;
                     }
                 }
             }
@@ -1200,7 +1552,7 @@ public final class WorldGen {
     }
 
     /** True when any orthogonal neighbour outside the room box is cave air. */
-    private static boolean opensToCave(byte[] b, int lx, int y, int lz,
+    private static boolean opensToCave(short[] b, int lx, int y, int lz,
                                        int x0, int z0, int x1, int z1) {
         int[] dx = {1, -1, 0, 0};
         int[] dz = {0, 0, 1, -1};
@@ -1250,7 +1602,15 @@ public final class WorldGen {
         }
     }
 
-    /** The village whose pieces can reach chunk (ccx, ccz), or null. */
+    /** The village whose pieces can reach chunk (ccx, ccz), or null.
+     *  Region rolls are memoized: villageInRegion is a pure (but noisy +
+     *  expensive) function of the region cell, so every overlapping chunk
+     *  in a village area used to re-roll it from scratch. Null results are
+     *  cached too (containsKey distinguishes "rolled: no village" from
+     *  "not rolled yet"). */
+    private final java.util.HashMap<Long, Village> villageRegionCache =
+            new java.util.HashMap<>();
+
     private Village villageNear(int ccx, int ccz) {
         int rmin = Math.floorDiv(ccx - 3, VILLAGE_REGION);
         int rmax = Math.floorDiv(ccx + 3, VILLAGE_REGION);
@@ -1271,8 +1631,25 @@ public final class WorldGen {
 
     /** Rolls one region cell into a village (pure function of rx, rz, seed).
      *  Vanilla spacing/separation/salt; biome and terrain checks do the
-     *  filtering. Public so the headless self-test can locate villages. */
+     *  filtering. Public so the headless self-test can locate villages.
+     *  Results are memoized per (rx, rz) - the roll is pure, so the cached
+     *  village is identical to a fresh roll. */
     public Village villageInRegion(int rx, int rz) {
+        long key = ((long) rx << 32) | (rz & 0xFFFFFFFFL);
+        Village v;
+        synchronized (villageRegionCache) {
+            v = villageRegionCache.get(key);
+            if (v != null || villageRegionCache.containsKey(key)) return v;
+        }
+        v = rollVillageInRegion(rx, rz);
+        synchronized (villageRegionCache) {
+            villageRegionCache.put(key, v);
+        }
+        return v;
+    }
+
+    /** The unmemoized village region roll (see villageInRegion). */
+    private Village rollVillageInRegion(int rx, int rz) {
         long hs = seed ^ (rx * 0x51A117L) ^ (rz * 0xC0FFEEL) ^ VILLAGE_SALT;
         Random rng = new Random(hs);
         // separation: the center stays >= 8 chunks from every cell edge
@@ -1301,9 +1678,11 @@ public final class WorldGen {
         return new Village(cx, cz, baseY, hs);
     }
 
-    private void buildVillages(Chunk c, byte[] b) {
+    /** Builds the village overlapping this chunk, if any; returns the
+     *  village (null when none) so generate() can bound the content top. */
+    private Village buildVillages(Chunk c, short[] b) {
         Village v = villageNear(c.cx, c.cz);
-        if (v == null) return;
+        if (v == null) return null;
         Random rng = new Random(v.s ^ 0x0F10DL);
 
         buildWell(c, b, v);
@@ -1357,6 +1736,7 @@ public final class WorldGen {
             buildLamp(c, b, v, v.cx + (int) (Math.cos(a) * r),
                     v.cz + (int) (Math.sin(a) * r));
         }
+        return v;
     }
 
     /** True when two {x0,z0,x1,z1} rectangles overlap (village site booking). */
@@ -1365,12 +1745,12 @@ public final class WorldGen {
     }
 
     /** Writes one cell only if it falls inside the chunk being generated. */
-    private void setIn(Chunk c, byte[] b, int wx, int wy, int wz, byte id) {
+    private void setIn(Chunk c, short[] b, int wx, int wy, int wz, int id) {
         int lx = wx - c.worldX;
         int lz = wz - c.worldZ;
         if (lx < 0 || lx >= Chunk.SIZE || lz < 0 || lz >= Chunk.SIZE) return;
         if (wy < 0 || wy >= Chunk.HEIGHT) return;
-        b[Chunk.index(lx, wy, lz)] = id;
+        b[Chunk.index(lx, wy, lz)] = (short) id;
     }
 
     /**
@@ -1378,8 +1758,8 @@ public final class WorldGen {
      * level, sets the floor block, and anchors the building with a
      * foundation of cobble + dirt down to the natural terrain.
      */
-    private void villageColumn(Chunk c, byte[] b, int wx, int wz,
-                               int floorY, int clearTo, byte floor) {
+    private void villageColumn(Chunk c, short[] b, int wx, int wz,
+                               int floorY, int clearTo, int floor) {
         int t = heightAt(wx, wz);
         for (int y = t + 1; y <= clearTo; y++) {
             setIn(c, b, wx, y, wz, Block.AIR);
@@ -1395,7 +1775,7 @@ public final class WorldGen {
         }
     }
 
-    private void buildVillageHouse(Chunk c, byte[] b, Village v,
+    private void buildVillageHouse(Chunk c, short[] b, Village v,
                                    int ox, int oz, int w, int d, int walls) {
         for (int lz = 0; lz < d; lz++) {
             for (int lx = 0; lx < w; lx++) {
@@ -1410,7 +1790,7 @@ public final class WorldGen {
                     boolean perim = lx == 0 || lx == w - 1 || lz == 0 || lz == d - 1;
                     if (!perim) continue;
                     boolean corner = (lx == 0 || lx == w - 1) && (lz == 0 || lz == d - 1);
-                    byte id = corner ? Block.LOG : Block.PLANKS;
+                    int id = corner ? Block.LOG : Block.PLANKS;
                     if (!corner && y == 2 && (lx + lz) % 2 == 0) id = Block.GLASS;
                     setIn(c, b, ox + lx, v.baseY + y, oz + lz, id);
                 }
@@ -1423,7 +1803,7 @@ public final class WorldGen {
         // flat roof with a spruce trim
         for (int lz = 0; lz < d; lz++) {
             for (int lx = 0; lx < w; lx++) {
-                byte id = (lx == 0 || lx == w - 1 || lz == 0 || lz == d - 1)
+                int id = (lx == 0 || lx == w - 1 || lz == 0 || lz == d - 1)
                         ? Block.SPRUCE_PLANKS : Block.PLANKS;
                 setIn(c, b, ox + lx, v.baseY + walls + 1, oz + lz, id);
             }
@@ -1434,7 +1814,7 @@ public final class WorldGen {
         setIn(c, b, ox + w - 2, v.baseY + 1, oz + d - 2, Block.TORCH);
     }
 
-    private void buildVillageFarm(Chunk c, byte[] b, Village v, int ox, int oz) {
+    private void buildVillageFarm(Chunk c, short[] b, Village v, int ox, int oz) {
         int w = 7, d = 5;
         for (int lz = 0; lz < d; lz++) {
             for (int lx = 0; lx < w; lx++) {
@@ -1459,7 +1839,7 @@ public final class WorldGen {
         }
     }
 
-    private void buildWell(Chunk c, byte[] b, Village v) {
+    private void buildWell(Chunk c, short[] b, Village v) {
         for (int lz = -1; lz <= 1; lz++) {
             for (int lx = -1; lx <= 1; lx++) {
                 villageColumn(c, b, v.cx + lx, v.cz + lz, v.baseY,
@@ -1489,7 +1869,7 @@ public final class WorldGen {
         }
     }
 
-    private void buildLamp(Chunk c, byte[] b, Village v, int wx, int wz) {
+    private void buildLamp(Chunk c, short[] b, Village v, int wx, int wz) {
         int g = Math.max(heightAt(wx, wz), v.baseY);
         setIn(c, b, wx, g + 1, wz, Block.LOG);
         setIn(c, b, wx, g + 2, wz, Block.LOG);
@@ -1498,14 +1878,14 @@ public final class WorldGen {
 
     /** Gravel path from the well to a building, following the terrain.
      *  Skips the well footprint so the path never punches through it. */
-    private void buildPath(Chunk c, byte[] b, Village v, int x0, int z0, int x1, int z1) {
+    private void buildPath(Chunk c, short[] b, Village v, int x0, int z0, int x1, int z1) {
         int x = x0, z = z0;
         while (x != x1) { pathCell(c, b, v, x, z); x += Integer.signum(x1 - x); }
         while (z != z1) { pathCell(c, b, v, x, z); z += Integer.signum(z1 - z); }
         pathCell(c, b, v, x, z);
     }
 
-    private void pathCell(Chunk c, byte[] b, Village v, int wx, int wz) {
+    private void pathCell(Chunk c, short[] b, Village v, int wx, int wz) {
         if (Math.abs(wx - v.cx) <= 1 && Math.abs(wz - v.cz) <= 1) return;  // the well
         int t = heightAt(wx, wz);
         if (t <= Config.SEA_LEVEL) return;                // no paths through water
@@ -1522,7 +1902,7 @@ public final class WorldGen {
     }
 
     /** Surface block per biome (spec section 2: each biome has its own look). */
-    private byte surfaceBlock(Biome biome, int h, int sea, boolean sandy,
+    private int surfaceBlock(Biome biome, int h, int sea, boolean sandy,
                               boolean rocky, boolean mesa, int patch, int wx, int wz) {
         switch (biome) {
             case DESERT:    return mesa ? Block.SANDSTONE : Block.SAND;
@@ -1551,7 +1931,7 @@ public final class WorldGen {
     }
 
     /** Sub-surface (3 blocks under the surface) per biome. */
-    private byte subsurfaceBlock(Biome biome, boolean sandy, boolean rocky, boolean mesa) {
+    private int subsurfaceBlock(Biome biome, boolean sandy, boolean rocky, boolean mesa) {
         if (mesa) return Block.SANDSTONE;
         switch (biome) {
             case DESERT:    return Block.SANDSTONE;          // sandstone under dunes
@@ -1567,7 +1947,7 @@ public final class WorldGen {
     }
 
     /** Water column fill for oceans / rivers / swamp pools (source blocks). */
-    private byte waterColumn(Biome biome, int wx, int y, int wz) {
+    private int waterColumn(Biome biome, int wx, int y, int wz) {
         if (biome == Biome.SWAMP && y == Config.SEA_LEVEL) {
             // swamp pools sit one block below sea level: no source above
             return Block.AIR;
@@ -1578,7 +1958,7 @@ public final class WorldGen {
     /** Rare small ruins: a 5x5 stone-brick platform with pillars and a
      *  glowing center. Placement is fully deterministic per-chunk and always
      *  fits inside one chunk, so generation order cannot change the result. */
-    private void buildRuins(Chunk c, byte[] b, int[] heights, Biome[] biomes) {
+    private void buildRuins(Chunk c, short[] b, int[] heights, Biome[] biomes) {
         int r = cellHash(c.cx, 77, c.cz, seed ^ 0x24A9, 40);
         if (r != 7) return; // ~1 in 40 chunks has a ruin
         Biome dom = biomes[(Chunk.SIZE / 2) * Chunk.SIZE + Chunk.SIZE / 2];
@@ -1637,7 +2017,7 @@ public final class WorldGen {
      * chunk-local; the tree TYPE comes from the column's biome. A simple
      * local-minimum hash rule keeps trunks from touching each other.
      */
-    private void plantTrees(Chunk c, byte[] b, int[] heights, Biome[] biomes) {
+    private void plantTrees(Chunk c, short[] b, int[] heights, Biome[] biomes) {
         Random rng = new Random(seed ^ (c.cx * 341873128712L) ^ (c.cz * 132897987541L));
         for (int lz = 2; lz < Chunk.SIZE - 2; lz++) {
             for (int lx = 2; lx < Chunk.SIZE - 2; lx++) {
@@ -1663,7 +2043,7 @@ public final class WorldGen {
 
                 int h = heights[i];
                 if (h <= Config.SEA_LEVEL + 1) continue;      // beach / underwater
-                byte surf = b[Chunk.index(lx, h, lz)];
+                int surf = b[Chunk.index(lx, h, lz)] & 0xFFFF;
                 boolean snowyGround = surf == Block.SNOW;
                 boolean grassyGround = surf == Block.GRASS || surf == Block.PODZOL;
                 if (!snowyGround && !grassyGround) continue;
@@ -1689,7 +2069,7 @@ public final class WorldGen {
     }
 
     /** Classic oak: straight trunk + rounded leaf blob (used by most biomes). */
-    private void plantOakTree(byte[] b, int lx, int h, int lz, Random rng) {
+    private void plantOakTree(short[] b, int lx, int h, int lz, Random rng) {
         int trunk = 4 + rng.nextInt(2); // 4..5
         if (h + trunk + 2 >= Chunk.HEIGHT) return;
         for (int i = 1; i <= trunk; i++) {
@@ -1708,7 +2088,7 @@ public final class WorldGen {
     }
 
     /** Birch: slender trunk, small round canopy, pale leaves. */
-    private void plantBirchTree(byte[] b, int lx, int h, int lz, Random rng) {
+    private void plantBirchTree(short[] b, int lx, int h, int lz, Random rng) {
         int trunk = 5 + rng.nextInt(3); // 5..7
         if (h + trunk + 2 >= Chunk.HEIGHT) return;
         for (int i = 1; i <= trunk; i++) {
@@ -1727,7 +2107,7 @@ public final class WorldGen {
     }
 
     /** Jungle tree: tall trunk with a wide two-layer canopy. */
-    private void plantJungleTree(byte[] b, int lx, int h, int lz, Random rng) {
+    private void plantJungleTree(short[] b, int lx, int h, int lz, Random rng) {
         int trunk = 6 + rng.nextInt(4); // 6..9
         if (h + trunk + 2 >= Chunk.HEIGHT) return;
         for (int i = 1; i <= trunk; i++) {
@@ -1747,7 +2127,7 @@ public final class WorldGen {
     }
 
     /** Taiga spruce: layered cone, narrower towards the top. */
-    private void plantTaigaTree(byte[] b, int lx, int h, int lz, Random rng, boolean snowy) {
+    private void plantTaigaTree(short[] b, int lx, int h, int lz, Random rng, boolean snowy) {
         int trunk = 5 + rng.nextInt(3); // 5..7
         if (h + trunk + 2 >= Chunk.HEIGHT) return;
         for (int i = 1; i <= trunk; i++) {
@@ -1776,7 +2156,7 @@ public final class WorldGen {
     }
 
     /** Savanna acacia-style: short trunk with a flat wide canopy. */
-    private void plantSavannaTree(byte[] b, int lx, int h, int lz, Random rng) {
+    private void plantSavannaTree(short[] b, int lx, int h, int lz, Random rng) {
         int trunk = 4 + rng.nextInt(2);
         if (h + trunk + 2 >= Chunk.HEIGHT) return;
         for (int i = 1; i <= trunk; i++) {
@@ -1795,21 +2175,21 @@ public final class WorldGen {
     }
 
     /** Leaves never overwrite logs or existing blocks. */
-    private void placeLeaf(byte[] b, int x, int y, int z, byte leafBlock) {
+    private void placeLeaf(short[] b, int x, int y, int z, int leafBlock) {
         if (x < 0 || x >= Chunk.SIZE || z < 0 || z >= Chunk.SIZE || y >= Chunk.HEIGHT) return;
         int idx = Chunk.index(x, y, z);
-        if (b[idx] == Block.AIR) b[idx] = leafBlock;
+        if ((b[idx] & 0xFFFF) == Block.AIR) b[idx] = (short) leafBlock;
     }
 
     /** Flowers and tall grass on suitable grass surfaces, per biome. */
-    private void plantGroundDecor(Chunk c, byte[] b, int[] heights, Biome[] biomes) {
+    private void plantGroundDecor(Chunk c, short[] b, int[] heights, Biome[] biomes) {
         for (int lz = 0; lz < Chunk.SIZE; lz++) {
             for (int lx = 0; lx < Chunk.SIZE; lx++) {
                 int i = lz * Chunk.SIZE + lx;
                 int h = heights[i];
                 if (h + 1 >= Chunk.HEIGHT) continue;
                 Biome biome = biomes[i];
-                byte surf = b[Chunk.index(lx, h, lz)];
+                int surf = b[Chunk.index(lx, h, lz)] & 0xFFFF;
                 if (b[Chunk.index(lx, h + 1, lz)] != Block.AIR) continue;
 
                 int r = cellHash(c.worldX + lx, h, c.worldZ + lz, seed ^ 0xF10E, 1000);
@@ -1862,9 +2242,780 @@ public final class WorldGen {
                 }
                 // mycelium patches grow mushrooms like vanilla mushroom fields
                 if (surf == Block.MYCELIUM && r < 130) {
-                    b[Chunk.index(lx, h + 1, lz)] = (r < 60)
-                            ? Block.RED_MUSHROOM : Block.BROWN_MUSHROOM;
+                    b[Chunk.index(lx, h + 1, lz)] = (short) ((r < 60)
+                            ? Block.RED_MUSHROOM : Block.BROWN_MUSHROOM);
                 }
+            }
+        }
+    }
+
+    // =========================================================================
+    // R3-C structures: ravines, mineshafts, desert temples, shipwrecks,
+    // icebergs, coral reefs, castles and bee nests.
+    //
+    // All structures are PURE functions of (seed, world position): region
+    // cells roll a deterministic description and every overlapping chunk
+    // re-derives the SAME description and writes only the cells that fall
+    // inside itself (the village "structure pieces" trick - cross-chunk
+    // structures never depend on generation order). Per-column decorations
+    // (icebergs, coral, ravine carving) are pure per-column hashes and are
+    // therefore seamless across borders by construction. Nothing here
+    // mutates shared state, so async worker threads can run them in
+    // parallel; costs stay in the low microseconds per chunk (region rolls
+    // are O(1) hashes and the footprint loops are bounded by the structure
+    // size, never by the chunk volume).
+    // =========================================================================
+
+    /** Region cell sizes in chunks (vanilla-flavoured rarity). */
+    private static final int RAVINE_REGION = 30;     // ~1 per 30x30 chunks
+    private static final int MINESHAFT_REGION = 16;  // ~1 per 16x16 chunks
+    private static final int TEMPLE_REGION = 60;     // ~1 per 60x60 chunks
+    private static final int SHIPWRECK_REGION = 40;  // ~1 per 40x40 ocean cells
+    private static final int ICEBERG_REGION = 30;    // field per 30x30 frozen
+    private static final int CORAL_REGION = 20;      // patch per 20x20 warm
+    private static final int CASTLE_REGION = 80;     // ~1 per 80x80 chunks
+
+    // ---- Ravines ------------------------------------------------------------
+
+    /** Deterministic ravine description (public for the QA hooks). */
+    public static final class Ravine {
+        public final int cx, cz;        // center block coordinates
+        public final boolean alongX;    // ravine axis (true = east-west)
+        public final int len;           // length in blocks
+        public final int halfW;         // half width at the widest point
+        public final int bottomY;       // canyon floor at the center
+        Ravine(int cx, int cz, boolean alongX, int len, int halfW, int bottomY) {
+            this.cx = cx; this.cz = cz; this.alongX = alongX;
+            this.len = len; this.halfW = halfW; this.bottomY = bottomY;
+        }
+    }
+
+    private final java.util.HashMap<Long, Ravine> ravineCache =
+            new java.util.HashMap<>();
+
+    /**
+     * The ravine rolled for region cell (rx, rz), or null. Memoized like
+     * the village roll (pure function, called by up to 9 chunks per cell).
+     * Public so the headless QA can locate a ravine deterministically.
+     */
+    public Ravine ravineInRegion(int rx, int rz) {
+        long key = ((long) rx << 32) | (rz & 0xFFFFFFFFL);
+        synchronized (ravineCache) {
+            if (ravineCache.containsKey(key)) return ravineCache.get(key);
+        }
+        Ravine r = rollRavine(rx, rz);
+        synchronized (ravineCache) {
+            ravineCache.put(key, r);
+        }
+        return r;
+    }
+
+    private Ravine rollRavine(int rx, int rz) {
+        long hs = seed ^ (rx * 0x1DA7AA1L) ^ (rz * 0xBADA110L) ^ 0x5AF01L;
+        Random rng = new Random(hs);
+        if (rng.nextInt(100) >= 55) return null;        // ~1 per region
+        // center: >= 10 chunks (160 blocks) from the cell edge, so a
+        // 128-block ravine can never leak past the region window
+        int margin = 10;
+        int ccx = (rx * RAVINE_REGION + margin
+                + rng.nextInt(RAVINE_REGION - 2 * margin)) * Chunk.SIZE + 8;
+        int ccz = (rz * RAVINE_REGION + margin
+                + rng.nextInt(RAVINE_REGION - 2 * margin)) * Chunk.SIZE + 8;
+        Biome b = biomeAt(ccx, ccz);
+        if (b == Biome.OCEAN || b == Biome.DEEP_OCEAN || b == Biome.RIVER) {
+            return null;
+        }
+        int surface = heightAt(ccx, ccz);
+        if (surface <= Config.SEA_LEVEL + 2) return null;
+        int len = 64 + rng.nextInt(64);                 // 64..128
+        int halfW = 1 + rng.nextInt(3);                 // width 3..7
+        int depth = 20 + rng.nextInt(26);               // 20..45 deep
+        int bottom = Math.max(6, surface - depth);
+        return new Ravine(ccx, ccz, rng.nextBoolean(), len, halfW, bottom);
+    }
+
+    /**
+     * Carves the ravine parts inside this chunk. Runs right after the cave
+     * suite (before decoration), so trees/grass never hang over fresh air
+     * and the canyon opens to the sky.
+     */
+    private void carveRavines(Chunk c, short[] b, int[] heights) {
+        final int sea = Config.SEA_LEVEL;
+        int rx = Math.floorDiv(c.cx, RAVINE_REGION);
+        int rz = Math.floorDiv(c.cz, RAVINE_REGION);
+        for (int dz = -1; dz <= 1; dz++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                Ravine r = ravineInRegion(rx + dx, rz + dz);
+                if (r == null) continue;
+                // chunk AABB vs the ravine's world AABB (reject fast)
+                int cx0 = r.alongX ? r.cx - r.len / 2 : r.cx - r.halfW - 1;
+                int cx1 = r.alongX ? r.cx + r.len / 2 : r.cx + r.halfW + 1;
+                int cz0 = r.alongX ? r.cz - r.halfW - 1 : r.cz - r.len / 2;
+                int cz1 = r.alongX ? r.cz + r.halfW + 1 : r.cz + r.len / 2;
+                if (c.worldX + Chunk.SIZE <= cx0 || c.worldX > cx1
+                        || c.worldZ + Chunk.SIZE <= cz0 || c.worldZ > cz1) {
+                    continue;
+                }
+                for (int lz = 0; lz < Chunk.SIZE; lz++) {
+                    int wz = c.worldZ + lz;
+                    if (wz < cz0 || wz > cz1) continue;
+                    for (int lx = 0; lx < Chunk.SIZE; lx++) {
+                        int wx = c.worldX + lx;
+                        if (wx < cx0 || wx > cx1) continue;
+                        int top = heights[lz * Chunk.SIZE + lx];
+                        if (top <= sea) continue;    // no ocean cuts
+                        int along = r.alongX ? wx - r.cx : wz - r.cz;
+                        int lateral = r.alongX ? wz - r.cz : wx - r.cx;
+                        int t = along + r.len / 2;
+                        if (t < 0 || t > r.len) continue;
+                        // ramp in/out + wiggle: the canyon narrows at the ends
+                        int ramp = Math.min(t, r.len - t);
+                        int wig = cellHash(wx, 0x71F, wz, seed ^ 0x6A71, 100);
+                        int half = Math.round(r.halfW * Math.min(1f, ramp / 14f)
+                                * (0.7f + 0.6f * (wig / 100f)));
+                        if (Math.abs(lateral) > half || half < 1) continue;
+                        int bottom = r.bottomY + (wig % 5) - 2;
+                        bottom = Math.max(4, bottom);
+                        // stepped ledges: skip some outer-band cells
+                        boolean outer = Math.abs(lateral) >= half;
+                        if (outer && cellHash(wx, 0x71C, wz, seed ^ 0x1E06, 100) < 22) {
+                            continue;
+                        }
+                        for (int y = bottom; y <= top; y++) {
+                            int idx = Chunk.index(lx, y, lz);
+                            int cur = b[idx] & 0xFFFF;
+                            if (cur == Block.BEDROCK) continue;
+                            b[idx] = (short) Block.AIR;
+                        }
+                        // floor: gravel/coarse-dirt debris, rare lava pools
+                        int fIdx = Chunk.index(lx, bottom, lz);
+                        if ((b[fIdx] & 0xFFFF) == Block.AIR) {
+                            if (bottom < 12 && Math.abs(lateral) <= 1) {
+                                b[fIdx] = (short) Block.LAVA;
+                            } else {
+                                b[fIdx] = (short) (cellHash(wx, bottom, wz,
+                                        seed ^ 0xD3B2, 100) < 50
+                                        ? Block.GRAVEL : Block.COARSE_DIRT);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Mineshafts ----------------------------------------------------------
+
+    /** Deterministic mineshaft description (public for the QA hooks). */
+    public static final class Mineshaft {
+        public final int baseY;
+        /** Corridors: {x0, z0, x1, z1, y}, axis-aligned, x0<=x1, z0<=z1. */
+        public final int[][] corridors;
+        /** Side room: {x0, z0, x1, z1, y} (interior box). */
+        public final int[] room;
+        Mineshaft(int baseY, int[][] corridors, int[] room) {
+            this.baseY = baseY; this.corridors = corridors; this.room = room;
+        }
+    }
+
+    /**
+     * The mineshaft rolled for region cell (rx, rz), or null. Public for QA.
+     */
+    public Mineshaft mineshaftInRegion(int rx, int rz) {
+        long hs = seed ^ (rx * 0x21DE80L) ^ (rz * 0x5E1F71L) ^ 0xE5AFE1L;
+        Random rng = new Random(hs);
+        if (rng.nextInt(100) >= 55) return null;
+        int margin = 6;
+        int ccx = (rx * MINESHAFT_REGION + margin
+                + rng.nextInt(MINESHAFT_REGION - 2 * margin)) * Chunk.SIZE + 8;
+        int ccz = (rz * MINESHAFT_REGION + margin
+                + rng.nextInt(MINESHAFT_REGION - 2 * margin)) * Chunk.SIZE + 8;
+        int yMin = Caves.v2g(8);                       // above the deepslate line
+        int yMax = Caves.v2g(40);
+        int baseY = yMin + rng.nextInt(Math.max(1, yMax - yMin));
+        int n = 2 + rng.nextInt(3);                    // 2..4 corridors
+        java.util.List<int[]> list = new java.util.ArrayList<>();
+        int[] room = null;
+        for (int i = 0; i < n; i++) {
+            boolean alongX = rng.nextBoolean();
+            int len = 24 + rng.nextInt(40);            // 24..64 (< margin*16)
+            int y = baseY + rng.nextInt(7) - 3;
+            int cx0, cx1, cz0, cz1;
+            if (alongX) {
+                cx0 = ccx - len / 2; cx1 = ccx + len / 2;
+                cz0 = cz1 = ccz + rng.nextInt(9) - 4;
+            } else {
+                cz0 = ccz - len / 2; cz1 = ccz + len / 2;
+                cx0 = cx1 = ccx + rng.nextInt(9) - 4;
+            }
+            // stay under the surface: sample the corridor spine
+            boolean ok = true;
+            for (int s = 0; s <= 4 && ok; s++) {
+                int sx = cx0 + (cx1 - cx0) * s / 4;
+                int sz = cz0 + (cz1 - cz0) * s / 4;
+                if (heightAt(sx, sz) - 8 < y + 3) ok = false;
+            }
+            if (!ok) continue;
+            list.add(new int[] {cx0, cz0, cx1, cz1, y});
+            if (room == null) {
+                int rx0 = (cx0 + cx1) / 2 - 2, rz0 = (cz0 + cz1) / 2 - 2;
+                room = new int[] {rx0, rz0, rx0 + 4, rz0 + 4, y};
+            }
+        }
+        if (list.isEmpty()) return null;
+        return new Mineshaft(baseY, list.toArray(new int[0][]), room);
+    }
+
+    /** One corridor cell: interior air, plank floor, rails, support frames. */
+    private void stampCorridorCell(Chunk c, short[] b, int wx, int wz, int y,
+                                   boolean alongX, int along, int phase,
+                                   int lat, Mineshaft m) {
+        // interior air, 3 tall
+        for (int yy = y; yy <= y + 2; yy++) {
+            setIn(c, b, wx, yy, wz, Block.AIR);
+        }
+        // collapsed segments: no floor, no rails
+        int seg = Math.floorDiv(along, 8);
+        boolean broken = cellHash(seg, y, m.baseY, seed ^ 0xB0ACE, 100) < 20;
+        if (!broken) {
+            setIn(c, b, wx, y - 1, wz, Block.PLANKS);
+            if (lat == 0) {
+                int pow = cellHash(wx, y, wz, seed ^ 0x9A11, 100);
+                setIn(c, b, wx, y, wz,
+                        pow < 15 ? Block.RAIL_POWERED : Block.RAIL);
+            }
+        }
+        // support frames every 6 cells (25% broken)
+        if (Math.floorMod(along - phase, 6) == 0 && !broken
+                && cellHash(wx, 0xF0A, wz, seed ^ 0xF0A, 100) >= 25) {
+            if (Math.abs(lat) == 1) {
+                setIn(c, b, wx, y, wz, Block.LOG);
+                setIn(c, b, wx, y + 1, wz, Block.LOG);
+            }
+            setIn(c, b, wx, y + 2, wz, Block.PLANKS);
+        }
+    }
+
+    /** Stamps the mineshaft parts inside this chunk (corridors + side room). */
+    private void buildMineshafts(Chunk c, short[] b) {
+        int rx = Math.floorDiv(c.cx, MINESHAFT_REGION);
+        int rz = Math.floorDiv(c.cz, MINESHAFT_REGION);
+        for (int dz = -1; dz <= 1; dz++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                Mineshaft m = mineshaftInRegion(rx + dx, rz + dz);
+                if (m == null) continue;
+                int c0 = c.worldX, c1 = c.worldX + Chunk.SIZE - 1;
+                int w0 = c.worldZ, w1 = c.worldZ + Chunk.SIZE - 1;
+                for (int[] cor : m.corridors) {
+                    int y = cor[4];
+                    boolean alongX = cor[1] == cor[3];
+                    // frame phase so every chunk derives the same frames
+                    int phase = alongX ? cor[0] : cor[1];
+                    // stamp the corridor with its two shoulder cells, bounded
+                    // by the chunk (cross-chunk corridors stay seamless)
+                    for (int along = Math.min(cor[0], cor[2]);
+                         along <= Math.max(cor[0], cor[2]); along++) {
+                        for (int lat = -1; lat <= 1; lat++) {
+                            int wx, wz;
+                            if (alongX) {
+                                wx = along;
+                                wz = cor[1] + lat;
+                            } else {
+                                wx = cor[0] + lat;
+                                wz = along;
+                            }
+                            if (wx < c0 || wx > c1 || wz < w0 || wz > w1) continue;
+                            stampCorridorCell(c, b, wx, wz, y, alongX, wx, phase,
+                                    lat, m);
+                        }
+                    }
+                }
+                // side room: carved pocket + spawner + loot chest
+                if (m.room != null) {
+                    int[] r = m.room;
+                    for (int wx = Math.max(r[0], c0); wx <= Math.min(r[2], c1); wx++) {
+                        for (int wz = Math.max(r[1], w0); wz <= Math.min(r[3], w1); wz++) {
+                            for (int yy = r[4]; yy <= r[4] + 2; yy++) {
+                                setIn(c, b, wx, yy, wz, Block.AIR);
+                            }
+                            setIn(c, b, wx, r[4] - 1, wz, Block.PLANKS);
+                        }
+                    }
+                    int mx = (r[0] + r[2]) / 2, mz = (r[1] + r[3]) / 2;
+                    if (mx >= c0 && mx <= c1 && mz >= w0 && mz <= w1) {
+                        setIn(c, b, mx, r[4], mz, Block.SPAWNER);
+                        setIn(c, b, r[0] + 1, r[4], r[1] + 1, Block.CHEST);
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Desert temples --------------------------------------------------------
+
+    /**
+     * The desert temple rolled for region cell (rx, rz):
+     * {cx, cz, baseY} or null. Public for QA.
+     */
+    public int[] templeInRegion(int rx, int rz) {
+        long hs = seed ^ (rx * 0x7EA1A1L) ^ (rz * 0xD10101L) ^ 0x7EA4EL;
+        Random rng = new Random(hs);
+        if (rng.nextInt(100) >= 60) return null;
+        int margin = 2;
+        int cx = (rx * TEMPLE_REGION + margin
+                + rng.nextInt(TEMPLE_REGION - 2 * margin)) * Chunk.SIZE + 8;
+        int cz = (rz * TEMPLE_REGION + margin
+                + rng.nextInt(TEMPLE_REGION - 2 * margin)) * Chunk.SIZE + 8;
+        if (biomeAt(cx, cz) != Biome.DESERT) return null;
+        int baseY = Integer.MAX_VALUE;
+        for (int i = 0; i < 8; i++) {
+            double a = i * Math.PI / 4.0;
+            int hx = cx + (int) (Math.cos(a) * 11);
+            int hz = cz + (int) (Math.sin(a) * 11);
+            if (biomeAt(hx, hz) != Biome.DESERT) return null;
+            baseY = Math.min(baseY, heightAt(hx, hz));
+        }
+        int centerH = heightAt(cx, cz);
+        if (baseY <= Config.SEA_LEVEL + 2 || centerH - baseY > 6) return null;
+        if (baseY + 14 >= Chunk.HEIGHT || baseY - 6 < 4) return null;
+        return new int[] {cx, cz, baseY};
+    }
+
+    /**
+     * Stamps the sandstone pyramid + hidden TNT chamber of the desert
+     * temple. Returns the structure's top y (for the maxSolidY hint) or -1.
+     */
+    private int buildDesertTemple(Chunk c, short[] b, int[] heights) {
+        int rx = Math.floorDiv(c.cx, TEMPLE_REGION);
+        int rz = Math.floorDiv(c.cz, TEMPLE_REGION);
+        int[] t = templeInRegion(rx, rz);
+        if (t == null) return -1;
+        int cx = t[0], cz = t[1], baseY = t[2];
+        int c0 = c.worldX, c1 = c.worldX + Chunk.SIZE - 1;
+        int w0 = c.worldZ, w1 = c.worldZ + Chunk.SIZE - 1;
+        if (c1 < cx - 10 || c0 > cx + 10 || w1 < cz - 10 || w0 > cz + 10) return -1;
+
+        // stepped 21x21 pyramid (outer ring at baseY, center at baseY+10)
+        for (int dx = -10; dx <= 10; dx++) {
+            for (int dz = -10; dz <= 10; dz++) {
+                int level = 10 - Math.max(Math.abs(dx), Math.abs(dz));
+                int topY = baseY + level;
+                int wx = cx + dx, wz = cz + dz;
+                if (wx < c0 || wx > c1 || wz < w0 || wz > w1) continue;
+                // clear any terrain/decoration above the pyramid surface
+                for (int y = topY + 1; y <= baseY + 16; y++) {
+                    setIn(c, b, wx, y, wz, Block.AIR);
+                }
+                for (int y = baseY; y <= topY; y++) {
+                    setIn(c, b, wx, y, wz, Block.SANDSTONE);
+                }
+            }
+        }
+
+        // hidden treasure chamber below the pyramid floor
+        for (int dx = -3; dx <= 3; dx++) {
+            for (int dz = -3; dz <= 3; dz++) {
+                for (int y = baseY - 4; y <= baseY - 1; y++) {
+                    boolean shell = Math.abs(dx) == 3 || Math.abs(dz) == 3
+                            || y == baseY - 4 || y == baseY - 1;
+                    setIn(c, b, cx + dx, y, cz + dz,
+                            shell ? Block.SANDSTONE : Block.AIR);
+                }
+            }
+        }
+        for (int[] p : new int[][] {{-1, -1}, {1, -1}, {-1, 1}, {1, 1}}) {
+            setIn(c, b, cx + p[0], baseY - 3, cz + p[1], Block.CHEST);
+            setIn(c, b, cx + p[0], baseY - 4, cz + p[1], Block.TNT); // trap!
+        }
+        setIn(c, b, cx, baseY - 3, cz - 2, Block.SUSPICIOUS_SAND);
+        setIn(c, b, cx, baseY - 3, cz + 2, Block.SUSPICIOUS_SAND);
+        return baseY + 11;
+    }
+
+    // ---- Shipwrecks -------------------------------------------------------------
+
+    /**
+     * The shipwreck rolled for region cell (rx, rz):
+     * {cx, cz, floorY, axisX(0/1), len, mastH} or null. Public for QA.
+     */
+    public int[] shipwreckInRegion(int rx, int rz) {
+        long hs = seed ^ (rx * 0x51A11L) ^ (rz * 0x40ACEL) ^ 0x51A2L;
+        Random rng = new Random(hs);
+        if (rng.nextInt(100) >= 50) return null;
+        int margin = 2;
+        int cx = (rx * SHIPWRECK_REGION + margin
+                + rng.nextInt(SHIPWRECK_REGION - 2 * margin)) * Chunk.SIZE + 8;
+        int cz = (rz * SHIPWRECK_REGION + margin
+                + rng.nextInt(SHIPWRECK_REGION - 2 * margin)) * Chunk.SIZE + 8;
+        Biome b = biomeAt(cx, cz);
+        if (b != Biome.OCEAN && b != Biome.DEEP_OCEAN) return null;
+        int floorY = heightAt(cx, cz);
+        if (floorY >= Config.SEA_LEVEL - 3 || floorY < 6) return null;
+        int len = 8 + rng.nextInt(6);                  // 8..13
+        int mastH = rng.nextInt(100) < 60 ? 4 + rng.nextInt(4) : 0;
+        return new int[] {cx, cz, floorY, rng.nextBoolean() ? 1 : 0, len, mastH};
+    }
+
+    /** Stamps the broken wooden hull; returns the mast top or -1. */
+    private int buildShipwreck(Chunk c, short[] b, int[] heights, Biome[] biomes) {
+        int rx = Math.floorDiv(c.cx, SHIPWRECK_REGION);
+        int rz = Math.floorDiv(c.cz, SHIPWRECK_REGION);
+        int[] s = shipwreckInRegion(rx, rz);
+        if (s == null) return -1;
+        int cx = s[0], cz = s[1], floorY = s[2];
+        boolean alongX = s[3] == 1;
+        int len = s[4], mastH = s[5];
+        // per-cell decay hash seed (same for every chunk)
+        long decaySalt = seed ^ (cx * 0x1111L) ^ (cz * 0x2222L);
+
+        for (int i = 0; i < len; i++) {
+            int wx = alongX ? cx - len / 2 + i : cx;
+            int wz = alongX ? cz : cz - len / 2 + i;
+            // taper the bow/stern
+            int half = i == 0 || i == len - 1 ? 1 : 2;
+            for (int lat = -half; lat <= half; lat++) {
+                int tx = alongX ? wx : wx + lat;
+                int tz = alongX ? wz + lat : wz;
+                int dk = cellHash(tx, floorY, tz, decaySalt, 100);
+                // hull walls: plank with decayed gaps
+                for (int y = floorY + 1; y <= floorY + 3; y++) {
+                    if (Math.abs(lat) == half && dk >= 25) {
+                        setIn(c, b, tx, y, tz, Block.PLANKS);
+                    }
+                }
+                // rib frames every 3 cells
+                if (Math.abs(lat) == half && i % 3 == 0) {
+                    setIn(c, b, tx, floorY + 1, tz, Block.LOG);
+                }
+                // deck (partly collapsed)
+                if (dk >= 40) {
+                    setIn(c, b, tx, floorY + 4, tz, Block.PLANKS);
+                }
+            }
+            // keel
+            setIn(c, b, wx, floorY, wz, Block.LOG);
+        }
+        // mast + loot chest at the midship
+        int mid = len / 2;
+        int mx = alongX ? cx - len / 2 + mid : cx;
+        int mz = alongX ? cz : cz - len / 2 + mid;
+        setIn(c, b, mx, floorY + 1, mz, Block.CHEST);
+        for (int y = floorY + 5; y <= floorY + 4 + mastH; y++) {
+            setIn(c, b, mx, y, mz, Block.LOG);
+        }
+        return mastH > 0 ? floorY + 4 + mastH : floorY + 4;
+    }
+
+    // ---- Icebergs ---------------------------------------------------------------
+
+    /**
+     * True when region cell (rx, rz) rolls an iceberg field (frozen ocean).
+     * Public for QA.
+     */
+    public boolean icebergField(int rx, int rz) {
+        long hs = seed ^ (rx * 0x1CEB3C0L) ^ (rz * 0x1CEB3C1L) ^ 0x1CEL;
+        Random rng = new Random(hs);
+        if (rng.nextInt(100) >= 45) return false;
+        int cx = (rx * ICEBERG_REGION + 15) * Chunk.SIZE;
+        int cz = (rz * ICEBERG_REGION + 15) * Chunk.SIZE;
+        Biome b = biomeAt(cx, cz);
+        if (b != Biome.OCEAN && b != Biome.DEEP_OCEAN) return false;
+        return temperature(cx, cz) < 0.15;
+    }
+
+    /** Stamps the iceberg field columns inside this chunk. */
+    private int buildIcebergs(Chunk c, short[] b, int[] heights, Biome[] biomes) {
+        int rx = Math.floorDiv(c.cx, ICEBERG_REGION);
+        int rz = Math.floorDiv(c.cz, ICEBERG_REGION);
+        if (!icebergField(rx, rz)) return -1;
+        final int sea = Config.SEA_LEVEL;
+        int top = -1;
+        for (int lz = 0; lz < Chunk.SIZE; lz++) {
+            for (int lx = 0; lx < Chunk.SIZE; lx++) {
+                int i = lz * Chunk.SIZE + lx;
+                Biome biome = biomes[i];
+                if (biome != Biome.OCEAN && biome != Biome.DEEP_OCEAN) continue;
+                int floor = heights[i];
+                if (floor >= sea - 2 || floor < 6) continue;
+                int wx = c.worldX + lx, wz = c.worldZ + lz;
+                // cluster mask: bergs grow in 4x4-cell clumps
+                if (cellHash(wx >> 2, 0x1CE, wz >> 2, seed ^ 0x1CE0, 100) >= 45) {
+                    continue;
+                }
+                if (cellHash(wx, 0x1CE, wz, seed ^ 0x1CE1, 1000) >= 260) continue;
+                int peak = 2 + cellHash(wx, 0x1CE, wz, seed ^ 0x1CE2, 6);
+                int sub = 2 + cellHash(wx, 0x1CE, wz, seed ^ 0x1CE3, 5);
+                int fromY = Math.max(3, floor - sub);
+                int toY = Math.min(Chunk.HEIGHT - 2, sea + peak);
+                for (int y = fromY; y <= toY; y++) {
+                    b[Chunk.index(lx, y, lz)] = (short) Block.PACKED_ICE;
+                }
+                // blue-ice core on tall bergs + snow caps
+                if (peak >= 5) {
+                    for (int y = sea + peak - 2; y <= sea + peak; y++) {
+                        b[Chunk.index(lx, y, lz)] = (short) Block.BLUE_ICE;
+                    }
+                }
+                if (cellHash(wx, 0x1CE, wz, seed ^ 0x1CE4, 100) < 34
+                        && sea + peak + 1 < Chunk.HEIGHT) {
+                    b[Chunk.index(lx, sea + peak + 1, lz)] = (short) Block.SNOW;
+                }
+                top = Math.max(top, toY + 1);
+            }
+        }
+        return top;
+    }
+
+    // ---- Coral reefs --------------------------------------------------------------
+
+    /**
+     * True when region cell (rx, rz) rolls a coral reef (warm shallow
+     * ocean). Public for QA.
+     */
+    public boolean coralReef(int rx, int rz) {
+        long hs = seed ^ (rx * 0x002A11L) ^ (rz * 0x003A11L) ^ 0xC0CA1L;
+        Random rng = new Random(hs);
+        if (rng.nextInt(100) >= 45) return false;
+        int cx = (rx * CORAL_REGION + 10) * Chunk.SIZE;
+        int cz = (rz * CORAL_REGION + 10) * Chunk.SIZE;
+        if (biomeAt(cx, cz) != Biome.OCEAN) return false;
+        return temperature(cx, cz) > 0.7;
+    }
+
+    /** Stamps the reef mounds inside this chunk; returns the reef top or -1. */
+    private int buildCoralReef(Chunk c, short[] b, int[] heights, Biome[] biomes) {
+        int rx = Math.floorDiv(c.cx, CORAL_REGION);
+        int rz = Math.floorDiv(c.cz, CORAL_REGION);
+        if (!coralReef(rx, rz)) return -1;
+        final int sea = Config.SEA_LEVEL;
+        int top = -1;
+        for (int lz = 0; lz < Chunk.SIZE; lz++) {
+            for (int lx = 0; lx < Chunk.SIZE; lx++) {
+                int i = lz * Chunk.SIZE + lx;
+                if (biomes[i] != Biome.OCEAN) continue;
+                int floor = heights[i];
+                if (floor < sea - 6 || floor > sea - 2) continue;
+                int wx = c.worldX + lx, wz = c.worldZ + lz;
+                // reef grows in 4x4 clumps with per-column mounds
+                if (cellHash(wx >> 2, 0xC0, wz >> 2, seed ^ 0xC0C0, 100) >= 55) {
+                    continue;
+                }
+                if (cellHash(wx, 0xC0, wz, seed ^ 0xC0C1, 1000) >= 280) continue;
+                int h = 1 + cellHash(wx, 0xC0, wz, seed ^ 0xC0C2, 3);
+                int toY = Math.min(sea - 1, floor + h);
+                for (int y = floor + 1; y <= toY; y++) {
+                    int dead = cellHash(wx, y, wz, seed ^ 0xC0C3, 100);
+                    b[Chunk.index(lx, y, lz)] = (short)
+                            (dead < 30 ? Block.DEAD_CORAL : Block.CORAL);
+                }
+                top = Math.max(top, toY);
+            }
+        }
+        return top;
+    }
+
+    // ---- Castles ---------------------------------------------------------------
+
+    /**
+     * The castle rolled for region cell (rx, rz): {cx, cz, baseY} or null.
+     * Public for QA.
+     */
+    public int[] castleInRegion(int rx, int rz) {
+        long hs = seed ^ (rx * 0xC0511EL) ^ (rz * 0xC0519EL) ^ 0xCA511L;
+        Random rng = new Random(hs);
+        if (rng.nextInt(100) >= 65) return null;
+        int margin = 3;
+        int cx = (rx * CASTLE_REGION + margin
+                + rng.nextInt(CASTLE_REGION - 2 * margin)) * Chunk.SIZE + 8;
+        int cz = (rz * CASTLE_REGION + margin
+                + rng.nextInt(CASTLE_REGION - 2 * margin)) * Chunk.SIZE + 8;
+        Biome b = biomeAt(cx, cz);
+        if (b == Biome.DESERT || b == Biome.OCEAN || b == Biome.DEEP_OCEAN
+                || b == Biome.RIVER || b == Biome.BEACH || b == Biome.SWAMP
+                || b == Biome.SNOWY_PLAINS || b == Biome.JUNGLE) {
+            return null;
+        }
+        int baseY = heightAt(cx, cz);
+        if (baseY <= Config.SEA_LEVEL + 8 || baseY > Config.SEA_LEVEL + 36) {
+            return null;
+        }
+        for (int i = 0; i < 8; i++) {                  // flat building ground
+            double a = i * Math.PI / 4.0;
+            int sx = cx + (int) (Math.cos(a) * 13);
+            int sz = cz + (int) (Math.sin(a) * 13);
+            if (Math.abs(heightAt(sx, sz) - baseY) > 6) return null;
+        }
+        if (baseY + 15 >= Chunk.HEIGHT || baseY - 6 < 4) return null;
+        return new int[] {cx, cz, baseY};
+    }
+
+    /** Stone-brick wall cell with mossy/cracked decay (vanilla palette). */
+    private int castleBrick(int wx, int y, int wz, long salt) {
+        int r = cellHash(wx, y, wz, salt, 100);
+        if (r < 12) return Block.MOSSY_BRICKS;
+        if (r < 20) return Block.CRACKED_STONE_BRICKS;
+        return Block.STONE_BRICKS;
+    }
+
+    /**
+     * Stamps the castle: 21x21 curtain wall with crenellations, four corner
+     * towers, a south gatehouse, a 9x9 central keep (3 plank floors, ladder,
+     * torches, loot chest) and a sealed spawner dungeon below. Returns the
+     * top y or -1.
+     */
+    private int buildCastle(Chunk c, short[] b, int[] heights) {
+        int rx = Math.floorDiv(c.cx, CASTLE_REGION);
+        int rz = Math.floorDiv(c.cz, CASTLE_REGION);
+        int[] t = castleInRegion(rx, rz);
+        if (t == null) return -1;
+        int cx = t[0], cz = t[1], baseY = t[2];
+        int c0 = c.worldX, c1 = c.worldX + Chunk.SIZE - 1;
+        int w0 = c.worldZ, w1 = c.worldZ + Chunk.SIZE - 1;
+        if (c1 < cx - 10 || c0 > cx + 10 || w1 < cz - 10 || w0 > cz + 10) return -1;
+        long salt = seed ^ (cx * 0x3333L) ^ (cz * 0x4444L);
+
+        // pass A: clear the courtyard (air over the footprint)
+        for (int dx = -10; dx <= 10; dx++) {
+            for (int dz = -10; dz <= 10; dz++) {
+                for (int y = baseY + 1; y <= baseY + 15; y++) {
+                    setIn(c, b, cx + dx, y, cz + dz, Block.AIR);
+                }
+            }
+        }
+        // pass B: curtain wall + crenellations
+        for (int dx = -10; dx <= 10; dx++) {
+            for (int dz = -10; dz <= 10; dz++) {
+                boolean wall = Math.abs(dx) == 10 || Math.abs(dz) == 10;
+                if (!wall) continue;
+                int wx = cx + dx, wz = cz + dz;
+                for (int y = baseY + 1; y <= baseY + 6; y++) {
+                    setIn(c, b, wx, y, wz, castleBrick(wx, y, wz, salt));
+                }
+                if ((dx + dz) % 2 == 0) {              // merlons
+                    setIn(c, b, wx, baseY + 7, wz, Block.STONE_BRICKS);
+                }
+            }
+        }
+        // pass C: corner towers (5x5, hollow, 12 tall, deck + crenellation)
+        for (int[] tc : new int[][] {{-10, -10}, {10, -10}, {-10, 10}, {10, 10}}) {
+            for (int dx = -2; dx <= 2; dx++) {
+                for (int dz = -2; dz <= 2; dz++) {
+                    int wx = cx + tc[0] + dx, wz = cz + tc[1] + dz;
+                    boolean perim = Math.abs(dx) == 2 || Math.abs(dz) == 2;
+                    for (int y = baseY + 1; y <= baseY + 12; y++) {
+                        setIn(c, b, wx, y, wz, perim
+                                ? castleBrick(wx, y, wz, salt) : Block.AIR);
+                    }
+                    setIn(c, b, wx, baseY + 12, wz, Block.PLANKS);   // deck
+                    if (Math.abs(dx) == 2 && Math.abs(dz) == 2) {
+                        setIn(c, b, wx, baseY + 13, wz, Block.STONE_BRICKS);
+                    }
+                    if (dx == 0 && dz == 0) {
+                        setIn(c, b, wx, baseY + 13, wz, Block.TORCH);
+                    }
+                }
+            }
+        }
+        // pass D: gatehouse - south wall gap + flanking stone posts
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int y = baseY + 1; y <= baseY + 3; y++) {
+                setIn(c, b, cx + dx, y, cz + 10, Block.AIR);       // gate gap
+            }
+        }
+        for (int dx : new int[] {-3, 3}) {
+            for (int y = baseY + 1; y <= baseY + 8; y++) {
+                setIn(c, b, cx + dx, y, cz + 10, Block.STONE_BRICKS);
+            }
+            setIn(c, b, cx + dx, baseY + 9, cz + 10, Block.TORCH);
+        }
+        // pass E: central keep (9x9 walls, 3 floors, ladder, loot)
+        for (int dx = -4; dx <= 4; dx++) {
+            for (int dz = -4; dz <= 4; dz++) {
+                int wx = cx + dx, wz = cz + dz;
+                boolean perim = Math.abs(dx) == 4 || Math.abs(dz) == 4;
+                for (int y = baseY + 1; y <= baseY + 8; y++) {
+                    setIn(c, b, wx, y, wz, perim
+                            ? castleBrick(wx, y, wz, salt) : Block.AIR);
+                }
+                setIn(c, b, wx, baseY, wz, Block.PLANKS);          // ground
+                if (!perim) {
+                    setIn(c, b, wx, baseY + 3, wz, Block.PLANKS);  // floor 2
+                    setIn(c, b, wx, baseY + 6, wz, Block.PLANKS);  // floor 3
+                }
+                setIn(c, b, wx, baseY + 9, wz, Block.PLANKS);      // roof
+            }
+        }
+        for (int y = baseY + 1; y <= baseY + 7; y++) {              // ladder
+            setIn(c, b, cx, y, cz - 3, Block.LADDER);
+        }
+        setIn(c, b, cx - 2, baseY + 1, cz - 2, Block.TORCH);
+        setIn(c, b, cx + 2, baseY + 1, cz + 2, Block.TORCH);
+        setIn(c, b, cx, baseY + 1, cz, Block.CHEST);
+        setIn(c, b, cx, baseY + 7, cz, Block.CHEST);
+        // pass F: sealed spawner dungeon below the keep
+        for (int dx = -2; dx <= 2; dx++) {
+            for (int dz = -2; dz <= 2; dz++) {
+                for (int y = baseY - 5; y <= baseY - 1; y++) {
+                    boolean shell = Math.abs(dx) == 2 || Math.abs(dz) == 2
+                            || y == baseY - 5 || y == baseY - 1;
+                    setIn(c, b, cx + dx, y, cz + dz,
+                            shell ? Block.STONE_BRICKS : Block.AIR);
+                }
+            }
+        }
+        setIn(c, b, cx, baseY - 4, cz, Block.SPAWNER);
+        setIn(c, b, cx + 1, baseY - 4, cz + 1, Block.CHEST);
+        setIn(c, b, cx - 1, baseY - 4, cz - 1, Block.TORCH);
+        return baseY + 13;
+    }
+
+    // ---- Bee nests -------------------------------------------------------------
+
+    /**
+     * Hangs 0-2 bee nests on forest tree trunks (vanilla: nests spawn on the
+     * canopy). Runs after the trees, so trunks exist when this scans.
+     */
+    private void buildBeeNests(Chunk c, short[] b, int[] heights, Biome[] biomes) {
+        Biome dom = biomes[(Chunk.SIZE / 2) * Chunk.SIZE + Chunk.SIZE / 2];
+        if (dom != Biome.FOREST && dom != Biome.DENSE_FOREST
+                && dom != Biome.JUNGLE) return;
+        long hs = seed ^ (c.cx * 0xBEE01L) ^ (c.cz * 0xBEE02L) ^ 0xBEEL;
+        Random rng = new Random(hs);
+        int nests;
+        int roll = rng.nextInt(100);
+        if (roll < 40) nests = 0;
+        else if (roll < 80) nests = 1;
+        else nests = 2;
+
+        for (int lz = 2; lz < Chunk.SIZE - 2 && nests > 0; lz++) {
+            for (int lx = 2; lx < Chunk.SIZE - 2 && nests > 0; lx++) {
+                int h = heights[lz * Chunk.SIZE + lx];
+                if (h + 10 >= Chunk.HEIGHT) continue;
+                int trunk = b[Chunk.index(lx, h + 1, lz)] & 0xFFFF;
+                if (trunk != Block.LOG && trunk != Block.BIRCH_LOG) continue;
+                // walk to the trunk top
+                int topY = h + 1;
+                while (topY + 1 < Chunk.HEIGHT) {
+                    int cur = b[Chunk.index(lx, topY + 1, lz)] & 0xFFFF;
+                    if (cur != Block.LOG && cur != Block.BIRCH_LOG) break;
+                    topY++;
+                }
+                // attach beside the top of the trunk, under the canopy
+                int dir = cellHash(c.worldX + lx, topY, c.worldZ + lz,
+                        seed ^ 0xBE5, 4);
+                int nx = lx + (dir == 0 ? 1 : dir == 1 ? -1 : 0);
+                int nz = lz + (dir == 2 ? 1 : dir == 3 ? -1 : 0);
+                if (nx < 0 || nx >= Chunk.SIZE || nz < 0 || nz >= Chunk.SIZE) {
+                    continue;
+                }
+                int cell = b[Chunk.index(nx, topY, nz)] & 0xFFFF;
+                if (cell != Block.AIR && cell != Block.LEAVES
+                        && cell != Block.BIRCH_LEAVES
+                        && cell != Block.SPRUCE_LEAVES) {
+                    continue;
+                }
+                b[Chunk.index(nx, topY, nz)] = (short) Block.BEE_NEST;
+                nests--;
             }
         }
     }

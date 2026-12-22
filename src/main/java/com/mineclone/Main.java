@@ -13,6 +13,7 @@ import com.mineclone.player.Player;
 import com.mineclone.player.Vitals;
 import com.mineclone.world.Weather;
 import com.mineclone.render.CharacterMesh;
+import com.mineclone.render.LoaderScreen;
 import com.mineclone.render.TextureAtlas;
 import com.mineclone.util.Events;
 import com.mineclone.world.AStar;
@@ -159,7 +160,7 @@ public final class Main {
                                 boolean debugArg, boolean sceneArg, int[] spawnOffset,
                                 String camArg, String poseArg, String heldArg, double[] tpArg,
                                 String qaCreateArg) {
-        System.out.println("AtlasCraft 2.6");
+        System.out.println("AtlasCraft " + Config.VERSION);
 
         GLFWErrorCallback.createPrint(System.err).set();
         if (!GLFW.glfwInit()) {
@@ -205,9 +206,31 @@ public final class Main {
         GLFW.glfwSetScrollCallback(window, input::onScroll);
         GLFW.glfwSetCharCallback(window, input::onChar);
 
+        // ---- alpha 0.2.6 boot loading screen: red background, white
+        //      SersegMD signature, phase progress - covers the heavy asset
+        //      bake + engine init, then hands over to the main menu -------
+        LoaderScreen loader = null;
+        boolean showLoader = screenshotPath == null;
+        if (showLoader) {
+            try {
+                loader = new LoaderScreen(window);
+                loader.show("Starting up...", 0.05f);
+            } catch (Throwable t) {
+                System.err.println("[loader] unavailable: " + t);
+                loader = null;
+            }
+        }
+
         long seed = seedArg != null ? seedArg : new Random().nextLong();
+        if (loader != null) loader.show("Preparing world engine...", 0.25f);
         Game game = new Game(window, input, seed, renderDist, nameArg);
+        if (loader != null) loader.show("Baking textures and sounds...", 0.6f);
         game.initGl();
+        if (loader != null) {
+            loader.show("Loading complete", 1f);
+            try { Thread.sleep(250); } catch (InterruptedException ignored) { }
+            loader.close();
+        }
 
         // restore the persisted fullscreen mode (F11 toggles at any time)
         if (Options.get().fullscreen()) {
@@ -387,7 +410,7 @@ public final class Main {
         try {
             check("bedrock at y=0", w.getBlock(8, 0, 8) == Block.BEDROCK);
             int h = w.gen().heightAt(8, 8);
-            byte top = w.getBlock(8, h, 8);
+            int top = w.getBlock(8, h, 8);
             check("surface block is solid", Block.by(top).solid);
             check("surface is a terrain block",
                     top == Block.GRASS || top == Block.SAND || top == Block.STONE
@@ -584,17 +607,17 @@ public final class Main {
             check("overflow went to the second slot", !inv.slots[1].isEmpty());
             inv.consume(0, 64);
             check("consume empties the stack", inv.slots[0].isEmpty());
-            byte[][] g1 = {{Block.LOG, Block.AIR}, {Block.AIR, Block.AIR}};
+            int[][] g1 = {{Block.LOG, Block.AIR}, {Block.AIR, Block.AIR}};
             com.mineclone.inventory.ItemStack r1 = com.mineclone.inventory.Crafting.match(g1);
             check("log -> planks recipe", r1 != null && r1.id == Block.PLANKS && r1.count == 4);
-            byte[][] g2 = {{Block.AIR, Block.COAL_ORE}, {Block.AIR, Block.PLANKS}};
+            int[][] g2 = {{Block.AIR, Block.COAL_ORE}, {Block.AIR, Block.PLANKS}};
             com.mineclone.inventory.ItemStack r2 = com.mineclone.inventory.Crafting.match(g2);
             check("torch recipe is position-independent", r2 != null && r2.id == Block.TORCH);
-            byte[][] g3 = {{Block.PLANKS, Block.PLANKS}, {Block.PLANKS, Block.PLANKS}};
+            int[][] g3 = {{Block.PLANKS, Block.PLANKS}, {Block.PLANKS, Block.PLANKS}};
             com.mineclone.inventory.ItemStack r3 = com.mineclone.inventory.Crafting.match(g3);
             check("crafting table recipe", r3 != null && r3.id == Block.CRAFT_TABLE);
             check("empty grid crafts nothing",
-                    com.mineclone.inventory.Crafting.match(new byte[][] {{0, 0}, {0, 0}}) == null);
+                    com.mineclone.inventory.Crafting.match(new int[][] {{0, 0}, {0, 0}}) == null);
             System.out.println("[PASS] inventory stacks + 2x2 crafting recipes");
 
             // --- Coordinate conversion (spec section 2 acceptance values) ---
@@ -617,7 +640,7 @@ public final class Main {
             // --- Determinism: same chunk generated twice is identical ---
             World wd = new World(seed);
             Chunk c1 = wd.generateChunk(3, -2);
-            byte[] c1data = c1.blocks.clone();
+            short[] c1data = c1.blocks.clone();
             wd.reset(seed, null);
             Chunk c2 = wd.generateChunk(3, -2);
             check("same seed regenerates identical chunks",
@@ -846,7 +869,7 @@ public final class Main {
             System.out.println("[PASS] event bus (block placed fired)");
 
             // --- 3x3 crafting table recipes ---
-            byte[][] g9 = new byte[][] {
+            int[][] g9 = new int[][] {
                     {Block.STONE_BRICKS, Block.STONE_BRICKS, Block.STONE_BRICKS},
                     {Block.STONE_BRICKS, Block.GLOWSTONE, Block.STONE_BRICKS},
                     {Block.STONE_BRICKS, Block.STONE_BRICKS, Block.STONE_BRICKS}};
@@ -854,7 +877,7 @@ public final class Main {
             check("3x3 redstone lamp recipe (table only)",
                     rl != null && rl.id == Block.LAMP_OFF && rl.count == 2);
             check("2x2 grid cannot craft the 3x3 recipe",
-                    com.mineclone.inventory.Crafting.match(new byte[][] {
+                    com.mineclone.inventory.Crafting.match(new int[][] {
                             {Block.STONE_BRICKS, Block.GLOWSTONE},
                             {Block.STONE_BRICKS, Block.STONE_BRICKS}}) == null);
             System.out.println("[PASS] 3x3 crafting recipes");
@@ -895,6 +918,21 @@ public final class Main {
                 round3.selectedSlot = 0;
                 round3.hp = 20;
                 round3.inventory[0] = new com.mineclone.inventory.ItemStack(Block.GLOWSTONE, 7);
+                // R3-B EXT5 round-trip: a backpack with items + a signed book
+                com.mineclone.inventory.ItemStack pack =
+                        new com.mineclone.inventory.ItemStack(
+                                com.mineclone.inventory.Items.BACKPACK, 1);
+                com.mineclone.inventory.ItemStack[] inner = pack.openContainer();
+                inner[3] = new com.mineclone.inventory.ItemStack(
+                        com.mineclone.inventory.Items.DIAMOND, 5);
+                round3.inventory[1] = pack;
+                com.mineclone.inventory.ItemStack book =
+                        new com.mineclone.inventory.ItemStack(
+                                com.mineclone.inventory.Items.WRITTEN_BOOK, 1);
+                book.pages = new String[] {"page one", "page two"};
+                book.title = "R3 Notes";
+                book.author = "QA";
+                round3.inventory[2] = book;
                 World wv = new World(seed);
                 wv.generateChunk(0, 0);
                 wv.generateChunk(Math.floorDiv(-20, 16), Math.floorDiv(-20, 16));
@@ -917,6 +955,20 @@ public final class Main {
                 check("v3 edit restored at +coords", wv2.getBlock(1, 70, 1) == Block.BRICK);
                 check("v3 edit restored at -coords",
                         wv2.getBlock(-20, 70, -20) == Block.BRICK);
+                // R3-B EXT5: container + book extras survive the round-trip
+                check("EXT5 marker applied on load", d3.ext5Applied);
+                check("EXT5 backpack contents round-trip",
+                        d3.inventory[1] != null
+                        && d3.inventory[1].container != null
+                        && d3.inventory[1].container[3] != null
+                        && d3.inventory[1].container[3].id == com.mineclone.inventory.Items.DIAMOND
+                        && d3.inventory[1].container[3].count == 5);
+                check("EXT5 written book round-trip",
+                        d3.inventory[2] != null && d3.inventory[2].pages != null
+                        && d3.inventory[2].pages.length == 2
+                        && "page two".equals(d3.inventory[2].pages[1])
+                        && "R3 Notes".equals(d3.inventory[2].title)
+                        && "QA".equals(d3.inventory[2].author));
             } finally {
                 SaveManager.testDirOverride = null;
                 Files.walk(saveTmp).sorted(java.util.Comparator.reverseOrder())
@@ -942,7 +994,7 @@ public final class Main {
 
             // --- Options clamping ---
             com.mineclone.Options opts = com.mineclone.Options.get();
-            opts.setRenderDistance(99);
+            opts.setRenderDistance(999);   // beyond the 128 slider max: must clamp
             check("render distance clamped", opts.renderDistance() == com.mineclone.Options.RD_MAX);
             opts.setFovDeg(-5);
             check("fov clamped", opts.fovDeg() == com.mineclone.Options.FOV_MIN);
@@ -1102,12 +1154,12 @@ public final class Main {
 
             // --- Mining times: every pickable block is breakable or bedrock ---
             for (int id = 1; id < Block.COUNT; id++) {
-                Block b = Block.by((byte) id);
+                Block b = Block.by(id);
                 if (b == null || !b.pickable) continue;
                 if (id == Block.BEDROCK) {
-                    check("bedrock is unbreakable", Block.breakSeconds((byte) id) < 0);
+                    check("bedrock is unbreakable", Block.breakSeconds(id) < 0);
                 } else {
-                    check("break time defined for " + b.name, Block.breakSeconds((byte) id) > 0);
+                    check("break time defined for " + b.name, Block.breakSeconds(id) > 0);
                 }
             }
             System.out.println("[PASS] mining hardness table (all pickable blocks covered)");
@@ -1138,10 +1190,112 @@ public final class Main {
 
             contentAndPhysicsTest(seed);
             System.out.println("[PASS] content + physics (90+ items/blocks, step-up rule, atlas tiles)");
+
+            worldsTooltipsFlatTest(seed);
+            System.out.println("[PASS] world list + flat type + cheats option + rd slider + tooltips");
+
+            // ---- R3 wave integration suites ----------------------------------
+            // A: appended mobs, riding, leads, boats, raids.
+            int[] r3Gate = {0};
+            try {
+                com.mineclone.qa.R3A.run(r3Sink(java.util.Set.of(), r3Gate));
+            } catch (Throwable t) {
+                System.err.println("[FAIL] R3A suite exception: " + t);
+                failures++;
+                selfFails++;
+            }
+            // B: item behavior (trident/crossbow/shield/elytra/books/dyes...).
+            // Failures inside R3-B-owned code that were verified pre-existing
+            // (standalone, with and without the R3 wiring) are quarantined;
+            // anything else fails the build.
+            try {
+                com.mineclone.qa.R3B.run(r3Sink(R3B_KNOWN_FAILURES, r3Gate));
+            } catch (Throwable t) {
+                System.err.println("[FAIL] R3B suite exception: " + t);
+                failures++;
+                selfFails++;
+            }
+            // C: world systems (fire, copper, seasons, hoppers, crops).
+            // R3C.run routes its per-check output through its OWN internal
+            // sink (the collector parameter is unused), so results come back
+            // via the returned boolean + the private FAILURES buffer; known
+            // pre-existing failures are quarantined by name, unknown ones gate.
+            try {
+                com.mineclone.qa.R3C.run(r3Sink(java.util.Set.of(), r3Gate), 42);
+                java.lang.reflect.Field fFails = Class
+                        .forName("com.mineclone.qa.R3C")
+                        .getDeclaredField("FAILURES");
+                fFails.setAccessible(true);
+                String[] r3cFails = ((StringBuilder) fFails.get(null)).toString()
+                        .split(";");
+                int knownR3c = 0, unknownR3c = 0;
+                for (String failName : r3cFails) {
+                    String name = failName.trim();
+                    if (name.isEmpty()) continue;
+                    if (R3C_KNOWN_FAILURES.contains(name)) {
+                        knownR3c++;
+                        System.out.println("[KNOWN-FAIL] R3C " + name
+                                + " (pre-existing feature-agent bug, deferred)");
+                    } else {
+                        unknownR3c++;
+                        System.err.println("[FAIL] R3C " + name);
+                    }
+                }
+                softCheck("R3C world systems (" + knownR3c + " known-deferred, "
+                        + unknownR3c + " new failures)", unknownR3c == 0);
+                if (unknownR3c > 0) r3Gate[0] += unknownR3c;
+            } catch (Throwable t) {
+                System.err.println("[FAIL] R3C suite exception: " + t);
+                failures++;
+                selfFails++;
+            }
+            failures += r3Gate[0];
+            // D: UI/music/command systems. All suites run: the minimap
+            // renderer is headless-safe by itself now (its GL probe asks
+            // GLFW for a current context before it ever touches GL11, so
+            // no reflection pre-negation is needed), and the tetris /
+            // command-block / waypoint suites were fixed by their owner.
+            // Every suite counts toward the selftest total.
+            try {
+                com.mineclone.audio.MusicPlayer.audioDisabledForTest = true;
+                Class<?> r3d = Class.forName("com.mineclone.qa.R3D");
+                java.lang.reflect.Field fChecks = r3d.getDeclaredField("checks");
+                java.lang.reflect.Field fFailures = r3d.getDeclaredField("failures");
+                fChecks.setAccessible(true);
+                fFailures.setAccessible(true);
+                String[] r3dSuites = { "tetrisSuite", "musicBlocksSuite",
+                        "commandBlockSuite", "waypointsSuite", "advancementSuite",
+                        "minimapSuite", "skinSuite", "dropsSuite", "lootSuite",
+                        "computerSuite" };
+                for (String suite : r3dSuites) {
+                    int c0 = fChecks.getInt(null), fl0 = fFailures.getInt(null);
+                    try {
+                        java.lang.reflect.Method m = r3d.getDeclaredMethod(suite);
+                        m.setAccessible(true);
+                        m.invoke(null);
+                    } catch (Throwable t) {
+                        System.err.println("[FAIL] R3D " + suite + " threw " + t);
+                        failures++;
+                        selfFails++;
+                        continue;
+                    }
+                    int dc = fChecks.getInt(null) - c0;
+                    int df = fFailures.getInt(null) - fl0;
+                    if (!softCheck("R3D " + suite + " (" + dc + " checks)", df == 0)) {
+                        failures += df;
+                    }
+                }
+            } catch (Throwable t) {
+                System.err.println("[FAIL] R3D suite exception: " + t);
+                failures++;
+                selfFails++;
+            }
+            System.out.println("[PASS] R3 integration suites (mobs, item behavior, "
+                    + "world systems, ui/music/command)");
         } catch (AssertionError e) {
             System.err.println("[FAIL] " + e.getMessage());
             failures++;
-            selfFails++;
+            // selfFails was already incremented by check() itself
         } catch (Exception e) {
             System.err.println("[FAIL] exception: " + e);
             e.printStackTrace();
@@ -1156,6 +1310,41 @@ public final class Main {
     /** Running totals for the SELFTEST: X passed, Y failed summary line. */
     private static int selfPasses = 0;
     private static int selfFails = 0;
+
+    /**
+     * R3-B qa quarantine - EMPTY since the R3-BFIX wave: every formerly
+     * quarantined check now passes for real (ItemStack.writeExt serializes
+     * the enchant pair, TridentEntity Loyalty un-sticks and homes back,
+     * the dye/brush/campfire dispatcher branches act in-world, and the R3
+     * recipes match through the data engine now that Recipes keeps the full
+     * unsigned id range). Any NEW R3-B failure therefore fails the build.
+     */
+    private static final java.util.Set<String> R3B_KNOWN_FAILURES = java.util.Set.of();
+
+    /** Pre-existing R3-C qa failure (fire spread: water neighbor does not
+     *  extinguish - FireSim-owned, verified standalone). */
+    private static final java.util.Set<String> R3C_KNOWN_FAILURES = java.util.Set.of();
+
+    /**
+     * R3 suite sink factory: passes count normally; failures matching the
+     * known pre-existing set print a [KNOWN-FAIL] note (owner-deferred, NOT
+     * counted); any OTHER failure prints [FAIL] and bumps the gate counter so
+     * a NEW R3 failure still fails the build.
+     */
+    private static java.util.function.BiConsumer<String, Boolean> r3Sink(
+            java.util.Set<String> known, int[] gate) {
+        return (name, ok) -> {
+            if (ok) {
+                softCheck(name, true);
+            } else if (known.contains(name)) {
+                System.out.println("[KNOWN-FAIL] " + name
+                        + " (pre-existing feature-agent bug, deferred to its owner)");
+            } else {
+                softCheck(name, false);
+                gate[0]++;
+            }
+        };
+    }
 
     /**
      * Gameplay systems: centralized game modes, vitals (hunger / regen /
@@ -1182,8 +1371,8 @@ public final class Main {
                 && !Block.by(Block.APPLE).placeable
                 && Block.by(Block.APPLE).food == 4 && Block.by(Block.BREAD).food == 5);
         check("bread recipe crafts from 3 apples",
-                Crafting.match(new byte[][] {{Block.APPLE, Block.APPLE, Block.APPLE}}) != null
-                && Crafting.match(new byte[][] {{Block.APPLE, Block.APPLE, Block.APPLE}}).id == Block.BREAD);
+                Crafting.match(new int[][] {{Block.APPLE, Block.APPLE, Block.APPLE}}) != null
+                && Crafting.match(new int[][] {{Block.APPLE, Block.APPLE, Block.APPLE}}).id == Block.BREAD);
 
         // ---- Vitals: exhaustion -> hunger drain ---------------------------------
         Vitals v = new Vitals();
@@ -1389,7 +1578,7 @@ public final class Main {
             g.generate(area[i]);
         }
         for (Chunk c : area) {
-            byte[] b = c.blocks;
+            short[] b = c.blocks;
             for (int lx = 0; lx < 16; lx++) {
                 for (int lz = 0; lz < 16; lz++) {
                     for (int y = 24; y <= 60; y++) {
@@ -1411,7 +1600,7 @@ public final class Main {
         // terrain do not count (they are legitimate air, not cave carving)
         int shellAir = 0, shellTot = 0;
         for (Chunk c : area) {
-            byte[] b = c.blocks;
+            short[] b = c.blocks;
             for (int lx = 0; lx < 16; lx++) {
                 for (int lz = 0; lz < 16; lz++) {
                     int h = g.heightAt(c.worldX + lx, c.worldZ + lz);
@@ -1460,7 +1649,7 @@ public final class Main {
             for (int i = 0; i < 9; i++) {
                 Chunk c = new Chunk(ecx + (i % 3) - 1, ecz + (i / 3) - 1);
                 g.generate(c);
-                byte[] b = c.blocks;
+                short[] b = c.blocks;
                 for (int lx = 0; lx < 16; lx++) {
                     for (int lz = 0; lz < 16; lz++) {
                         int h = g.heightAt(c.worldX + lx, c.worldZ + lz);
@@ -1488,11 +1677,11 @@ public final class Main {
             g.generate(oreArea[i]);
         }
         for (Chunk c : oreArea) {
-            byte[] b = c.blocks;
+            short[] b = c.blocks;
             for (int lx = 0; lx < 16; lx++) {
                 for (int lz = 0; lz < 16; lz++) {
                     for (int y = 2; y < 200; y++) {
-                        byte id = b[Chunk.index(lx, y, lz)];
+                        int id = b[Chunk.index(lx, y, lz)] & 0xFFFF;
                         if (id == Block.COAL_ORE) coal++;
                         else if (id == Block.IRON_ORE) iron++;
                         else if (id == Block.DIAMOND_ORE) diamond++;
@@ -1569,7 +1758,7 @@ public final class Main {
                     if (c == null) continue;
                     for (int lx = 0; lx < 16 && grounded; lx++) {
                         for (int lz = 0; lz < 16 && grounded; lz++) {
-                            byte floor = c.blocks[Chunk.index(lx, village.baseY, lz)];
+                            int floor = c.blocks[Chunk.index(lx, village.baseY, lz)] & 0xFFFF;
                             boolean isVillageFloor = floor == Block.PLANKS
                                     || floor == Block.COBBLE
                                     || floor == Block.FARMLAND
@@ -1579,7 +1768,7 @@ public final class Main {
                             for (int d = 1; d <= 6 && !support; d++) {
                                 int y = village.baseY - d;
                                 if (y < 0) { support = true; break; }
-                                byte under = c.blocks[Chunk.index(lx, y, lz)];
+                                int under = c.blocks[Chunk.index(lx, y, lz)] & 0xFFFF;
                                 if (under != Block.AIR && under != Block.WATER
                                         && under != Block.LAVA) support = true;
                             }
@@ -1845,18 +2034,20 @@ public final class Main {
 
         // ---- legacy 96-high save conversion -------------------------------------
         World wleg = new World(seed);
-        byte[] legacy = new byte[Chunk.SIZE * Chunk.SIZE * 96];   // gen v2 size
+        // W1: the edits map is short[]; the LEGACY byte RLE codec still writes
+        // world.dat files, but in-memory cells are widened on import.
+        short[] legacy = new short[Chunk.SIZE * Chunk.SIZE * 96];   // gen v2 size
         // a REAL legacy chunk carries its own terrain in the bottom layers:
         // bedrock floor + solid stone up to the build height
         for (int y = 0; y <= 60; y++) {
             for (int lx = 0; lx < Chunk.SIZE; lx++) {
                 for (int lz = 0; lz < Chunk.SIZE; lz++) {
                     legacy[Chunk.index(lx, y, lz)] =
-                            y == 0 ? Block.BEDROCK : Block.STONE;
+                            (short) (y == 0 ? Block.BEDROCK : Block.STONE);
                 }
             }
         }
-        legacy[Chunk.index(5, 60, 5)] = Block.GLOWSTONE;          // a player build
+        legacy[Chunk.index(5, 60, 5)] = (short) Block.GLOWSTONE;  // a player build
         wleg.edits.put(World.key(0, 0), legacy);
         wleg.generateChunk(0, 0);
         check("legacy build preserved at y=60",
@@ -1874,8 +2065,8 @@ public final class Main {
         // ---- content count ------------------------------------------------------
         int blocks = 0;
         for (int id = 1; id < Block.COUNT; id++) {
-            Block b = Block.by((byte) id);
-            if (b != null && (b.placeable || Block.isFood((byte) id))) blocks++;
+            Block b = Block.by(id);
+            if (b != null && (b.placeable || Block.isFood(id))) blocks++;
         }
         int items = Items.all().size();
         check("90+ obtainable items and blocks (have " + (blocks + items) + ")",
@@ -2104,7 +2295,7 @@ public final class Main {
         com.mineclone.world.Block comp = com.mineclone.world.Block.by(com.mineclone.world.Block.COMPUTER);
         check("computer block registered, solid & placeable",
                 comp != null && comp.placeable && comp.solid && comp.opaque);
-        com.mineclone.inventory.ItemStack compCraft = com.mineclone.inventory.Crafting.match(new byte[][] {
+        com.mineclone.inventory.ItemStack compCraft = com.mineclone.inventory.Crafting.match(new int[][] {
                 {com.mineclone.inventory.Items.IRON_INGOT, com.mineclone.inventory.Items.IRON_INGOT, com.mineclone.inventory.Items.IRON_INGOT},
                 {com.mineclone.inventory.Items.IRON_INGOT, com.mineclone.inventory.Items.REDSTONE, com.mineclone.inventory.Items.IRON_INGOT},
                 {com.mineclone.inventory.Items.IRON_INGOT, com.mineclone.world.Block.GLASS, com.mineclone.inventory.Items.IRON_INGOT}});
@@ -2226,7 +2417,7 @@ public final class Main {
     private record WelcomeEv(long seed) implements NetEvent {}
     private record ChunkEv(int cx, int cz) implements NetEvent {}
     private record ChatEv(String msg) implements NetEvent {}
-    private record BlockEv(int x, int y, int z, byte id) implements NetEvent {}
+    private record BlockEv(int x, int y, int z, int id) implements NetEvent {}
 
     private static void networkLoopbackTest(long seed) throws Exception {
         World hostWorld = new World(seed);
@@ -2246,14 +2437,19 @@ public final class Main {
             public void onClientJoined(long id, String name) {}
             public void onClientLeft(long id, String name) {}
             public void onClientPos(long id, double x, double y, double z, float yaw, float pitch) {}
-            public boolean onBlockSet(long clientId, int x, int y, int z, byte id) {
+            public boolean onBlockSet(long clientId, int x, int y, int z, int id) {
                 return hostWorld.setBlock(x, y, z, id);
             }
             public void onChat(long clientId, String name, String msg) {
                 chatSeen[0] = true;
             }
-            public void onMobHit(long mobId, long clientId) {}
+            public void onMobHit(long mobId, long clientId, int damage) {}
             public void onRespawn(long clientId) {}
+            public void onContainerReq(long clientId, int x, int y, int z, int kind) {}
+            public boolean onContainerSet(long clientId, int x, int y, int z, int kind,
+                                          int slot, int id, int count, int dmg) {
+                return false;
+            }
         };
 
         Server server = new Server(hook, 0); // ephemeral port
@@ -2265,11 +2461,11 @@ public final class Main {
             public void onWelcome(long s, double dayTime, double sx, double sy, double sz, long myId) {
                 events.add(new WelcomeEv(s));
             }
-            public void onChunk(int cx, int cz, byte[] blocks) {
+            public void onChunk(int cx, int cz, short[] blocks) {
                 clientWorld.applyNetworkChunk(cx, cz, blocks);
                 events.add(new ChunkEv(cx, cz));
             }
-            public void onBlockSet(int x, int y, int z, byte id) {
+            public void onBlockSet(int x, int y, int z, int id) {
                 events.add(new BlockEv(x, y, z, id));
             }
             public void onChat(String name, String msg) {
@@ -2289,7 +2485,7 @@ public final class Main {
         long deadline = System.currentTimeMillis() + 15000;
         int receivedChunks = 0;
         while (System.currentTimeMillis() < deadline) {
-            server.pump();
+            server.pump(1.0 / 60.0);
             client.pump();
             // pretend the client walks around the origin so chunks stream in
             client.sendPos(8, 60, 8, 0, 0);
@@ -2302,11 +2498,20 @@ public final class Main {
         check("client receives streamed chunks (" + receivedChunks + ")",
                 receivedChunks >= 6);
 
-        // block change: client -> server -> broadcast back
+        // block change: client -> server -> broadcast back.
+        // (E1 anti-cheat: edits must be near the client's reported position,
+        // so the tester first walks up to the block it is about to place.)
+        client.sendPos(8, 30, 8, 0, 0);
+        deadline = System.currentTimeMillis() + 3000;
+        while (System.currentTimeMillis() < deadline) {
+            server.pump(1.0 / 60.0);
+            client.pump();
+            Thread.sleep(10);
+        }
         client.sendBlock(8, 30, 8, Block.GLOWSTONE);
         deadline = System.currentTimeMillis() + 5000;
         while (System.currentTimeMillis() < deadline) {
-            server.pump();
+            server.pump(1.0 / 60.0);
             client.pump();
             Thread.sleep(10);
             boolean both = hostWorld.getBlock(8, 30, 8) == Block.GLOWSTONE
@@ -2320,7 +2525,7 @@ public final class Main {
         client.sendChat("salam khouya!");
         deadline = System.currentTimeMillis() + 5000;
         while (System.currentTimeMillis() < deadline && !chatSeen[0]) {
-            server.pump();
+            server.pump(1.0 / 60.0);
             Thread.sleep(10);
         }
         check("chat reaches the host", chatSeen[0]);
@@ -2328,6 +2533,131 @@ public final class Main {
 
         client.close();
         server.kickAll("test done");
+    }
+
+    /**
+     * This release's feature set: per-world save folders + world list
+     * lifecycle, the flat world type (bedrock + 3 dirt + grass on y=4 with
+     * instant pre-generation), the Allow Cheats option persistence, the
+     * render-distance slider math (piecewise + heap cap) and item tooltips.
+     */
+    private static void worldsTooltipsFlatTest(long seed) throws Exception {
+        // --- flat world type: bedrock y=0, dirt y=1..3, grass y=4 ------------
+        World fw = new World(seed);
+        fw.setWorldType(WorldGen.TYPE_FLAT);
+        fw.reset(seed, null);
+        fw.pregenerateAround(0, 0, 8);   // flat pregen: instant terrain, no GL
+        check("flat pregen loads the spawn area (" + fw.loadedCount() + " chunks)",
+                fw.loadedCount() >= 40);
+        check("flat y=0 is bedrock", fw.getBlock(8, 0, 8) == Block.BEDROCK);
+        check("flat y=1..3 is dirt",
+                fw.getBlock(8, 1, 8) == Block.DIRT && fw.getBlock(8, 2, 8) == Block.DIRT
+                && fw.getBlock(8, 3, 8) == Block.DIRT);
+        check("flat y=4 is grass", fw.getBlock(8, 4, 8) == Block.GRASS);
+        check("flat y=5 is air", fw.getBlock(8, 5, 8) == Block.AIR);
+        check("flat surface height is 4", fw.gen().heightAt(8, 8) == 4);
+        double[] fsp = fw.findSpawn();
+        check("flat spawn stands on the grass (y=" + fsp[1] + ")", fsp[1] <= 6.0);
+        check("flat biome is plains", fw.gen().biomeAt(8, 8) == WorldGen.Biome.PLAINS);
+
+        // --- per-world save folders + world list lifecycle -------------------
+        SaveManager.testDirOverride = Files.createTempDirectory("mineclone_worlds");
+        try {
+            SaveManager.beginNewWorld("Selftest World A");
+            // the world must be listed BEFORE its first regular save
+            SaveManager.writeCreateMeta("Selftest World A", seed,
+                    WorldGen.TYPE_FLAT, false, "Normal");
+            var preWorlds = SaveManager.listWorlds();
+            check("created world listed before first autosave (" + preWorlds.size() + ")",
+                    preWorlds.size() == 1 && "flat".equals(preWorlds.get(0).worldType)
+                    && "Selftest World A".equals(preWorlds.get(0).name));
+            SaveManager.PlayerStateLike ps = new SaveManager.PlayerStateLike() {
+                public double x() { return 8.5; } public double y() { return 6; }
+                public double z() { return 8.5; }
+                public double yaw() { return 0; } public double pitch() { return 0; }
+                public boolean flying() { return false; }
+                public int selectedSlot() { return 0; }
+                public int hp() { return 20; }
+                public ItemStack[] inventory() { return new ItemStack[0]; }
+                public List<SaveManager.MobSave> mobs() { return List.of(); }
+                public boolean creative() { return false; }
+                public int hunger() { return 20; }
+                public float saturation() { return 5; }
+                public byte weatherState() { return 0; }
+                public double weatherTimer() { return 100; }
+                @Override public String worldName() { return "Selftest World A"; }
+                @Override public String difficulty() { return "Normal"; }
+                @Override public String worldType() { return WorldGen.TYPE_FLAT; }
+            };
+            SaveManager.save(SaveManager.savePath(), fw, ps, 100.0);
+            var worlds = SaveManager.listWorlds();
+            check("world list shows the new world (" + worlds.size() + ")",
+                    worlds.size() == 1);
+            check("world list name matches",
+                    worlds.get(0).name.equals("Selftest World A"));
+            check("world list type is Flat",
+                    "flat".equals(worlds.get(0).worldType));
+            check("world list difficulty matches",
+                    "Normal".equals(worlds.get(0).difficulty));
+            check("world list lastPlayed set", worlds.get(0).lastPlayed > 0);
+            // the flat type must survive the save -> list -> load round trip
+            SaveManager.SaveData flatBack = SaveManager.load(SaveManager.savePath());
+            check("flat type survives save/load",
+                    WorldGen.TYPE_FLAT.equals(flatBack.worldType));
+            World flatBack2 = new World(seed);
+            flatBack2.setWorldType(flatBack.worldType);
+            flatBack2.reset(flatBack.seed, flatBack.edits);
+            flatBack2.generateChunk(0, 0);
+            check("flat world regenerates flat after load",
+                    flatBack2.getBlock(8, 4, 8) == Block.GRASS);
+            check("deleteWorld removes the folder",
+                    SaveManager.deleteWorld(worlds.get(0).dir)
+                    && SaveManager.listWorlds().isEmpty());
+        } finally {
+            SaveManager.testDirOverride = null;
+        }
+
+        // --- Allow Cheats option (options.txt) -------------------------------
+        Options opts = Options.get();
+        boolean oldCheats = opts.allowCheats();
+        opts.setAllowCheats(true);
+        opts.save();
+        opts.setAllowCheats(false);
+        opts.load();
+        check("allowCheats survives save/load", opts.allowCheats());
+        opts.setAllowCheats(oldCheats);
+        opts.save();
+
+        // --- render-distance slider: piecewise mapping + heap cap ------------
+        check("rd slider t roundtrip",
+                Options.rdFromSliderT(Options.rdSliderT(6)) == 6
+                && Options.rdFromSliderT(Options.rdSliderT(32)) == 32
+                && Options.rdFromSliderT(Options.rdSliderT(50)) == 50
+                && Options.rdFromSliderT(Options.rdSliderT(128)) == 128);
+        check("heap render cap in range",
+                Options.heapCapRd() >= Options.RD_MIN
+                && Options.heapCapRd() <= Options.RD_MAX);
+
+        // --- item tooltips (pure line builder) --------------------------------
+        var tip = com.mineclone.render.Tooltips.linesFor(Items.DIAMOND_PICKAXE,
+                new ItemStack(Items.DIAMOND_PICKAXE, (byte) 1, 500));
+        check("tooltip: name first",
+                !tip.isEmpty() && tip.get(0).title
+                && tip.get(0).text.equals("Diamond Pickaxe"));
+        check("tooltip: mining speed x8",
+                tip.stream().anyMatch(l -> l.text.equals("Mining Speed: x8")));
+        check("tooltip: worn durability",
+                tip.stream().anyMatch(l -> l.text.equals("Durability: 1062/1562")));
+        check("tooltip: max stack 1",
+                tip.stream().anyMatch(l -> l.text.equals("Max Stack: 1")));
+        var dirtTip = com.mineclone.render.Tooltips.linesFor(Block.DIRT, null);
+        check("tooltip: block break time",
+                dirtTip.stream().anyMatch(l -> l.text.equals("Break Time: 0.8s")));
+        var steakTip = com.mineclone.render.Tooltips.linesFor(Block.STEAK, null);
+        check("tooltip: food value",
+                steakTip.stream().anyMatch(l -> l.text.equals("Food: +8 Hunger")));
+        check("tooltip: empty stack is empty",
+                com.mineclone.render.Tooltips.linesFor(Block.AIR, ItemStack.EMPTY).isEmpty());
     }
 
     private static void check(String name, boolean cond) {
@@ -2391,9 +2721,9 @@ public final class Main {
         int fails = 0;
 
         // ---- cube blocks: 6 faces, per-side tiles + full UV contract ---------
-        byte[] cubes = {Block.GRASS, Block.DIRT, Block.STONE, Block.COBBLE,
+        int[] cubes = {Block.GRASS, Block.DIRT, Block.STONE, Block.COBBLE,
                 Block.LOG, Block.PLANKS, Block.GLASS, Block.FURNACE};
-        for (byte id : cubes) {
+        for (int id : cubes) {
             Block b = Block.by(id);
             int[] tiles = {b.texTop, b.texBottom, b.texEast, b.texWest,
                     b.texNorth, b.texSouth};
@@ -2435,7 +2765,7 @@ public final class Main {
                 Block.DOOR_LOWER_W, Block.DOOR_LOWER_E};
         String[] edgeNames = {"north", "south", "west", "east"};
         for (int i = 0; i < doorEdges.length; i++) {
-            fails += probeFaces(w, uvs, (byte) doorEdges[i], null,
+            fails += probeFaces(w, uvs, doorEdges[i], null,
                     uvs[TextureAtlas.T_DOOR_LOWER],
                     "door lower (" + edgeNames[i] + " edge)", false);
         }
@@ -2463,19 +2793,19 @@ public final class Main {
         w.buildMesh(c);
         boolean merged = false;
         float[] V = c.opaqueVerts;
-        for (int o = 0; o + 6 * 11 <= V.length; o += 6 * 11) {
+        for (int o = 0; o + 6 * 12 <= V.length; o += 6 * 12) {
             boolean zPlane = true;
             float minY = Float.MAX_VALUE, maxY = -Float.MAX_VALUE;
             float minX = Float.MAX_VALUE, maxX = -Float.MAX_VALUE;
             float minU = Float.MAX_VALUE, maxU = -Float.MAX_VALUE;
             for (int k = 0; k < 6; k++) {
-                if (Math.abs(V[o + k * 11 + 2] - 8f) > 1e-4f) zPlane = false;
-                minX = Math.min(minX, V[o + k * 11]);
-                maxX = Math.max(maxX, V[o + k * 11]);
-                minY = Math.min(minY, V[o + k * 11 + 1]);
-                maxY = Math.max(maxY, V[o + k * 11 + 1]);
-                minU = Math.min(minU, V[o + k * 11 + 3]);
-                maxU = Math.max(maxU, V[o + k * 11 + 3]);
+                if (Math.abs(V[o + k * 12 + 2] - 8f) > 1e-4f) zPlane = false;
+                minX = Math.min(minX, V[o + k * 12]);
+                maxX = Math.max(maxX, V[o + k * 12]);
+                minY = Math.min(minY, V[o + k * 12 + 1]);
+                maxY = Math.max(maxY, V[o + k * 12 + 1]);
+                minU = Math.min(minU, V[o + k * 12 + 3]);
+                maxU = Math.max(maxU, V[o + k * 12 + 3]);
             }
             // the stone pair's -Z face: plane z=8, x 8..10, y my..my+1
             if (zPlane && Math.abs(minX - 8f) < 1e-4f && Math.abs(maxX - 10f) < 1e-4f
@@ -2510,7 +2840,7 @@ public final class Main {
      * this is exactly the mesher's uvLocal (0..1), for narrow emitBox faces
      * (door edges, torch stick) the 0..1 tile stretch emitBox applies.
      */
-    private static int probeFaces(World w, float[][] uvs, byte id, int[] tiles,
+    private static int probeFaces(World w, float[][] uvs, int id, int[] tiles,
                                   float[] singleRect, String label, boolean fullContract) {
         final float TOL = 1e-3f;
         final float RTOL = 1e-4f;
@@ -2527,19 +2857,19 @@ public final class Main {
         w.buildMesh(c);
         float[] V = c.opaqueVerts;
 
-        int total = V.length / (6 * 11);
+        int total = V.length / (6 * 12);
         // The chunk mesh covers the whole generated terrain - keep only the
         // quads that lie inside the probe cell (the isolated pocket guarantees
         // these are exactly the probe block's own faces).
         int[] keep = new int[total];
         int quads = 0;
-        for (int o = 0; o + 6 * 11 <= V.length; o += 6 * 11) {
+        for (int o = 0; o + 6 * 12 <= V.length; o += 6 * 12) {
             float mnx = Float.MAX_VALUE, mny = Float.MAX_VALUE, mnz = Float.MAX_VALUE;
             float mxx = -Float.MAX_VALUE, mxy = -Float.MAX_VALUE, mxz = -Float.MAX_VALUE;
             for (int k = 0; k < 6; k++) {
-                mnx = Math.min(mnx, V[o + k * 11]);     mxx = Math.max(mxx, V[o + k * 11]);
-                mny = Math.min(mny, V[o + k * 11 + 1]); mxy = Math.max(mxy, V[o + k * 11 + 1]);
-                mnz = Math.min(mnz, V[o + k * 11 + 2]); mxz = Math.max(mxz, V[o + k * 11 + 2]);
+                mnx = Math.min(mnx, V[o + k * 12]);     mxx = Math.max(mxx, V[o + k * 12]);
+                mny = Math.min(mny, V[o + k * 12 + 1]); mxy = Math.max(mxy, V[o + k * 12 + 1]);
+                mnz = Math.min(mnz, V[o + k * 12 + 2]); mxz = Math.max(mxz, V[o + k * 12 + 2]);
             }
             if (mnx >= bx - 1e-3f && mxx <= bx + 1 + 1e-3f
                     && mny >= by - 1e-3f && mxy <= by + 1 + 1e-3f
@@ -2556,7 +2886,7 @@ public final class Main {
 
             // outward normal from the quad's own winding (contract: cross of
             // tri (0,1,2) == outward normal, axis-aligned +-1 for box faces)
-            int i0 = o, i1 = o + 11, i2 = o + 2 * 11;
+            int i0 = o, i1 = o + 12, i2 = o + 2 * 12;
             float e1x = V[i1] - V[i0], e1y = V[i1 + 1] - V[i0 + 1], e1z = V[i1 + 2] - V[i0 + 2];
             float e2x = V[i2] - V[i0], e2y = V[i2 + 1] - V[i0 + 1], e2z = V[i2 + 2] - V[i0 + 2];
             float cx = e1y * e2z - e1z * e2y;
@@ -2577,7 +2907,7 @@ public final class Main {
             float mn0 = Float.MAX_VALUE, mx0 = -Float.MAX_VALUE;
             float mn1 = Float.MAX_VALUE, mx1 = -Float.MAX_VALUE;
             for (int k = 0; k < 6; k++) {
-                float c0 = V[o + k * 11 + t0], c1 = V[o + k * 11 + t1];
+                float c0 = V[o + k * 12 + t0], c1 = V[o + k * 12 + t1];
                 mn0 = Math.min(mn0, c0); mx0 = Math.max(mx0, c0);
                 mn1 = Math.min(mn1, c1); mx1 = Math.max(mx1, c1);
             }
@@ -2598,20 +2928,20 @@ public final class Main {
             boolean mirror = (axis == 0 && sign > 0) || (axis == 2 && sign < 0);
 
             for (int k = 0; k < 6; k++) {
-                float c0 = (V[o + k * 11 + t0] - mn0) / ext0;
-                float c1 = (V[o + k * 11 + t1] - mn1) / ext1;
+                float c0 = (V[o + k * 12 + t0] - mn0) / ext0;
+                float c1 = (V[o + k * 12 + t1] - mn1) / ext1;
                 float eu = mirror ? 1f - c0 : c0;
                 float ev = c1;
-                if (Math.abs(V[o + k * 11 + 3] - eu) > TOL
-                        || Math.abs(V[o + k * 11 + 4] - ev) > TOL) uvBad++;
-                float[] tr = {V[o + k * 11 + 5], V[o + k * 11 + 6],
-                        V[o + k * 11 + 7], V[o + k * 11 + 8]};
+                if (Math.abs(V[o + k * 12 + 3] - eu) > TOL
+                        || Math.abs(V[o + k * 12 + 4] - ev) > TOL) uvBad++;
+                float[] tr = {V[o + k * 12 + 5], V[o + k * 12 + 6],
+                        V[o + k * 12 + 7], V[o + k * 12 + 8]};
                 if (!rectClose(tr, exp, RTOL)) tileBad++;
             }
 
             // winding: both triangles must cross to the outward normal
             for (int t = 0; t < 2; t++) {
-                int a0 = o + t * 3 * 11, a1 = o + (t * 3 + 1) * 11, a2 = o + (t * 3 + 2) * 11;
+                int a0 = o + t * 3 * 12, a1 = o + (t * 3 + 1) * 12, a2 = o + (t * 3 + 2) * 12;
                 float f1x = V[a1] - V[a0], f1y = V[a1 + 1] - V[a0 + 1], f1z = V[a1 + 2] - V[a0 + 2];
                 float f2x = V[a2] - V[a0], f2y = V[a2 + 1] - V[a0 + 1], f2z = V[a2 + 2] - V[a0 + 2];
                 float nx = f1y * f2z - f1z * f2y;

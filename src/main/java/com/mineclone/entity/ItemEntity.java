@@ -9,14 +9,14 @@ import com.mineclone.world.World;
  * collision that the player vacuum-collects when close enough.
  */
 public final class ItemEntity extends Entity {
-    public byte blockId;
+    public int blockId;   // W1: was byte
     public int count;
     public double spin;          // visual rotation angle
     public double pickupDelay;
     // previous sim state for render-time interpolation
     public double prevX, prevY, prevZ, prevSpin;
 
-    public ItemEntity(byte blockId, int count, double x, double y, double z) {
+    public ItemEntity(int blockId, int count, double x, double y, double z) {
         this.blockId = blockId;
         this.count = count;
         this.x = x;
@@ -51,8 +51,8 @@ public final class ItemEntity extends Entity {
         return count + intoCount <= Config.MAX_STACK;
     }
 
-    public static ItemEntity fromBreak(byte blockId, double x, double y, double z) {
-        byte drop = Block.dropOf(blockId);
+    public static ItemEntity fromBreak(int blockId, double x, double y, double z) {
+        int drop = Block.dropOf(blockId);
         if (drop == Block.AIR) return null;
         return new ItemEntity(drop, 1, x, y, z);
     }

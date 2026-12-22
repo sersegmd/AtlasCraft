@@ -61,6 +61,8 @@ public final class SoundManager {
 
     private final Map<String, Sample[]> library = new HashMap<>();
     private final List<Clip> loops = new ArrayList<>();
+    /** R3: on-demand situational loops (fire/campfire/elytra) by logical name. */
+    private final Map<String, Clip> namedLoops = new HashMap<>();
     private final Random rng = new Random();
     private final boolean available;
     private long lastAnyVoiceNs = 0;
@@ -194,6 +196,41 @@ public final class SoundManager {
                 "hit", "stone",
                 // one-shots with distinct files
                 "thunder_0", "thunder_1",
+                // ---- R3 wave: new mobs (real vanilla recordings) ------------
+                "voice_horse", "hurt_horse", "death_horse",
+                "voice_camel", "hurt_camel", "death_camel",
+                "voice_dolphin", "hurt_dolphin", "death_dolphin",
+                "voice_cat", "hurt_cat", "death_cat",
+                "voice_llama", "hurt_llama", "death_llama",
+                "voice_axolotl", "hurt_axolotl", "death_axolotl",
+                "voice_bee", "hurt_bee", "death_bee",
+                "voice_pillager", "hurt_pillager", "death_pillager",
+                "hurt_wither", "death_wither",
+                "golem_attack", "golem_damage", "golem_death",
+                // ---- R3 wave: items / blocks -------------------------------
+                "horse_gallop", "horse_jump", "horse_land", "horse_breathe",
+                "horse_eat", "horse_armor", "horse_angry",
+                "camel_dash", "camel_eat", "camel_sit", "camel_stand",
+                "dolphin_idle", "dolphin_idle_water", "dolphin_attack",
+                "dolphin_jump", "dolphin_play", "dolphin_splash",
+                "bee_aggressive", "bee_sting", "bee_pollinate",
+                "cat_meow", "cat_purr", "cat_hiss", "cat_beg", "cat_eat",
+                "llama_angry", "llama_spit", "llama_eat",
+                "axolotl_attack", "axolotl_idle",
+                "pillager_celebrate", "raid_horn",
+                "wither_idle", "wither_spawn", "wither_shoot",
+                "boat_paddle_water", "boat_paddle_land",
+                "bobber_cast", "bobber_retrieve", "fish_flop", "fish_swim",
+                "firework_launch", "firework_blast", "firework_twinkle",
+                "trident_throw", "trident_hit", "trident_return",
+                "trident_impact", "trident_riptide",
+                "crossbow_shoot", "crossbow_load_start",
+                "crossbow_load_middle", "crossbow_load_end",
+                "shield_block",
+                "brush", "brush_complete",
+                "note_bass", "note_snare", "note_bell", "note_flute",
+                "note_banjo", "note_bd", "note_bit", "note_hat", "note_pling",
+                "hopper_click", "snowball_throw",
         };
         for (String name : names) {
             String[] files = filesOf(name);
@@ -241,6 +278,73 @@ public final class SoundManager {
         }
         if (!genericDeath.isEmpty()) {
             library.put("mob_death", genericDeath.toArray(new Sample[0]));
+        }
+
+        // ---- R3 voice aliases: new mobs reuse their idle/hurt/death pools ---
+        aliasPool("voice_horse", "horse_idle");
+        aliasPool("hurt_horse", "horse_hurt");
+        aliasPool("death_horse", "horse_death");
+        aliasPool("voice_camel", "camel_idle");
+        aliasPool("hurt_camel", "camel_hurt");
+        aliasPool("death_camel", "camel_death");
+        aliasPool("voice_dolphin", "dolphin_idle");
+        aliasPool("hurt_dolphin", "dolphin_hurt");
+        aliasPool("death_dolphin", "dolphin_death");
+        aliasPool("voice_cat", "cat_meow");
+        aliasPool("hurt_cat", "cat_hiss");
+        aliasPool("death_cat", "llama_death"); // no real cat death recording; reuse llama death (near-identical small cat).
+        aliasPool("voice_llama", "llama_idle");
+        aliasPool("hurt_llama", "llama_hurt");
+        aliasPool("voice_axolotl", "axolotl_idle");
+        aliasPool("hurt_axolotl", "axolotl_hurt");
+        aliasPool("death_axolotl", "axolotl_death");
+        aliasPool("voice_bee", "bee_pollinate");
+        aliasPool("hurt_bee", "bee_hurt");
+        aliasPool("death_bee", "bee_death");
+        aliasPool("voice_pillager", "pillager_idle");
+        aliasPool("hurt_pillager", "pillager_hurt");
+        aliasPool("death_pillager", "pillager_death");
+        aliasPool("hurt_wither", "wither_hurt");
+        aliasPool("death_wither", "wither_death");
+    }
+
+    /** library.put(dst, library.get(src)) if src exists - silent no-op otherwise. */
+    private void aliasPool(String dst, String src) {
+        Sample[] s = library.get(src);
+        if (s != null) library.put(dst, s);
+    }
+
+    /**
+     * R3: on-demand situational loop (fire, campfire, elytra glide).
+     * Start with {@code on=true}; call again with volume to adjust;
+     * stop with {@code on=false}. Multiple callers per name are merged by
+     * last-writer-wins - the game layer is responsible for arbitration.
+     */
+    public void setNamedLoop(String name, boolean on, float vol01) {
+        if (!available) return;
+        Clip c = namedLoops.get(name);
+        if (on) {
+            if (c == null) {
+                try {
+                    String[] files = filesOf(name);
+                    if (files.length == 0) return;
+                    Sample sm = loadSample(files[0]);
+                    c = AudioSystem.getClip();
+                    c.open(sm.format, sm.data, 0, sm.data.length);
+                    c.loop(Clip.LOOP_CONTINUOUSLY);
+                    c.start();
+                    namedLoops.put(name, c);
+                } catch (Throwable t) {
+                    if (c != null) { try { c.close(); } catch (Throwable ignored) {} }
+                    namedLoops.remove(name);
+                    return;
+                }
+            }
+            float v = Math.max(0f, Math.min(1f, vol01)) * channelVol[Channel.BLOCKS.ordinal()] * masterVol * (muted ? 0f : 1f);
+            setGain(c, v);
+        } else if (c != null) {
+            try { c.stop(); c.close(); } catch (Throwable ignored) {}
+            namedLoops.remove(name);
         }
     }
 

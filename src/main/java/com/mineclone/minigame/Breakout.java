@@ -62,6 +62,20 @@ public final class Breakout implements Apps.App {
     /** Best score reached this session (MineOS stores it between runs). */
     public int getBest() { return best; }
 
+    /** MineOS notifies the real content size at open/maximize so paddle
+     *  clamping + mouse steering use the true court from frame 1. */
+    @Override public void onResize(float w, float h) {
+        this.w = w; this.h = h;
+    }
+
+    // ---- QA accessors (headless: com.mineclone.qa.R3D drives these) ----
+    public float qaPaddleX() { return paddleX; }
+    public int qaScore() { return score; }
+    public int qaLives() { return lives; }
+    public int qaLevel() { return level; }
+    public boolean qaOver() { return over; }
+    public boolean qaLaunched() { return launched; }
+
     private void resetAll() {
         lives = 3;
         score = 0;

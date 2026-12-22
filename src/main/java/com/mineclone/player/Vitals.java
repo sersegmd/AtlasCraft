@@ -1,5 +1,7 @@
 package com.mineclone.player;
 
+import com.mineclone.inventory.Items;
+
 /**
  * Player vitals: health (20 HP = 10 hearts), hunger (20 = 10 icons with a
  * hidden saturation buffer), exertion exhaustion and the underwater air
@@ -70,6 +72,102 @@ public final class Vitals {
 
     /** Spends n levels (never below 0). */
     public void spendLevels(int n) { level = Math.max(0, level - n); }
+
+    // ---- Potion effects (26.2 brewing) --------------------------------------
+    /** Walk/sprint speed multiplier (1 = normal, 1.3 = Speed potion). */
+    public float effectSpeed = 1f;
+    /** Melee damage multiplier (1 = normal, 1.5 = Strength potion). */
+    public float effectStrength = 1f;
+    /** Seconds left of each timed effect (0 = inactive). */
+    public float effectRegenLeft;
+    public float effectNightLeft;
+    public float effectFireLeft;
+    // HUD-facing timers for the multiplier effects (they have no multiplier
+    // to read the remaining time from).
+    public float effectSpeedLeft;
+    public float effectStrengthLeft;
+    private float regenPotionTimer = POTION_REGEN_EVERY;
+
+    /** Seconds between regeneration potion heals. */
+    public static final float POTION_REGEN_EVERY = 2.5f;
+    /** Potion effect durations (seconds). */
+    public static final float POTION_SPEED_SECONDS = 90f;
+    public static final float POTION_STRENGTH_SECONDS = 90f;
+    public static final float POTION_REGEN_SECONDS = 45f;
+    public static final float POTION_NIGHT_SECONDS = 120f;
+    public static final float POTION_FIRE_SECONDS = 90f;
+    /** Effect magnitudes. */
+    public static final float POTION_SPEED_MULT = 1.30f;
+    public static final float POTION_STRENGTH_MULT = 1.50f;
+
+    /**
+     * Applies the effect of a drunk potion id. Unknown potion ids are
+     * ignored (the drink flow still returns the glass bottle).
+     */
+    public void applyPotion(int potionItemId) {
+        if (potionItemId == Items.POTION_SPEED) {
+            effectSpeed = POTION_SPEED_MULT;
+            effectSpeedLeft = POTION_SPEED_SECONDS;
+        } else if (potionItemId == Items.POTION_STRENGTH) {
+            effectStrength = POTION_STRENGTH_MULT;
+            effectStrengthLeft = POTION_STRENGTH_SECONDS;
+        } else if (potionItemId == Items.POTION_REGEN) {
+            effectRegenLeft = POTION_REGEN_SECONDS;
+            regenPotionTimer = 0f;   // first heal lands right away
+        } else if (potionItemId == Items.POTION_NIGHT_VISION) {
+            effectNightLeft = POTION_NIGHT_SECONDS;
+        } else if (potionItemId == Items.POTION_FIRE_RES) {
+            effectFireLeft = POTION_FIRE_SECONDS;
+        }
+    }
+
+    /**
+     * Advances the potion timers for one step: countdowns run out, the
+     * multipliers snap back to 1 when their potion expires, Regeneration
+     * heals 1 HP every 2.5 s through the same direct-hp path the natural
+     * regeneration uses, and Night Vision pushes its strength into the
+     * world renderer (1 while active, 0 otherwise).
+     */
+    public void tickEffects(float dt) {
+        if (effectSpeedLeft > 0) {
+            effectSpeedLeft -= dt;
+            if (effectSpeedLeft <= 0) { effectSpeedLeft = 0; effectSpeed = 1f; }
+        } else {
+            effectSpeed = 1f;
+        }
+        if (effectStrengthLeft > 0) {
+            effectStrengthLeft -= dt;
+            if (effectStrengthLeft <= 0) { effectStrengthLeft = 0; effectStrength = 1f; }
+        } else {
+            effectStrength = 1f;
+        }
+        if (effectRegenLeft > 0) {
+            effectRegenLeft -= dt;
+            if (hp > 0 && hp < MAX_HP) {
+                regenPotionTimer -= dt;
+                if (regenPotionTimer <= 0) {
+                    regenPotionTimer = POTION_REGEN_EVERY;
+                    hp = Math.min(MAX_HP, hp + 1);
+                }
+            }
+            if (effectRegenLeft <= 0) effectRegenLeft = 0;
+        }
+        if (effectNightLeft > 0) {
+            effectNightLeft -= dt;
+            if (effectNightLeft <= 0) effectNightLeft = 0;
+        }
+        if (effectFireLeft > 0) {
+            effectFireLeft -= dt;
+            if (effectFireLeft <= 0) effectFireLeft = 0;
+        }
+        com.mineclone.render.WorldRenderer.setNightVision(effectNightLeft > 0 ? 1f : 0f);
+    }
+
+    /** True while at least one potion effect is active (HUD icons). */
+    public boolean anyEffectActive() {
+        return effectSpeedLeft > 0 || effectStrengthLeft > 0
+                || effectRegenLeft > 0 || effectNightLeft > 0 || effectFireLeft > 0;
+    }
 
     private float regenTimer = REGEN_EVERY;
     private float starveTimer = STARVE_EVERY;
@@ -203,11 +301,13 @@ public final class Vitals {
         return out;
     }
 
-    /** Classic fall-damage curve: full block past the 4.5-block safe height
-     *  costs 1 HP (the value is in half-hearts, like everything else). */
+    /** Classic fall-damage curve: full block past the safe height (B4: read
+     *  from Config instead of a duplicated 4.5 literal) costs 1 HP per block
+     *  (the value is in half-hearts, like everything else). */
     public static int fallDamage(double fallDistance) {
-        if (fallDistance <= 4.5) return 0;
-        return (int) ((fallDistance - 4.5) * 2.0);
+        double safe = com.mineclone.Config.FALL_DAMAGE_START;
+        if (fallDistance <= safe) return 0;
+        return (int) ((fallDistance - safe) * 2.0);
     }
 
     /** Structured damage reason for sounds / HUD feedback. */

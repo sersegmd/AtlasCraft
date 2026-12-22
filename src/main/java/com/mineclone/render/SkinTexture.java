@@ -5,6 +5,7 @@ import org.lwjgl.opengl.GL13;
 import org.lwjgl.system.MemoryUtil;
 
 import java.nio.ByteBuffer;
+import java.nio.file.Files;
 
 /**
  * Procedurally painted classic Steve skin (64x64, vanilla layout, no
@@ -20,6 +21,64 @@ import java.nio.ByteBuffer;
  */
 public final class SkinTexture {
     public static final int SIZE = 64;
+
+    // ---- R3-D skin variants (skin picker) -------------------------------------
+
+    /** Picker labels, index = variant id. 0 = the classic Custom skin. */
+    public static final String[] VARIANT_NAMES = {
+            "Custom", "Steve (vanilla)", "Alex (vanilla)", "Zombie",
+            "Zombie Villager", "Piglin"};
+
+    /** Bundled 64x64 vanilla-layout sheets (null = Custom: player.png / procedural). */
+    private static final String[] VARIANT_RESOURCES = {
+            null,
+            "/skins/vanilla_steve.png",
+            "/skins/vanilla_alex.png",
+            "/skins/skin_zombie.png",
+            "/skins/skin_zombie_villager.png",
+            "/skins/skin_piglin.png",
+    };
+
+    private static final java.nio.file.Path SELECTION_FILE =
+            java.nio.file.Path.of("skins", "selection.txt");
+
+    private static int selected = loadSelected();
+    private static SkinTexture active;
+
+    /** The chosen variant id (persisted to skins/selection.txt). */
+    public static int selectedVariant() { return selected; }
+
+    public static int variantCount() { return VARIANT_NAMES.length; }
+
+    public static String variantName(int i) {
+        return i >= 0 && i < VARIANT_NAMES.length ? VARIANT_NAMES[i] : "?";
+    }
+
+    /** Reads the persisted variant id (0 when the file is missing/bad). */
+    private static int loadSelected() {
+        try {
+            if (!Files.isRegularFile(SELECTION_FILE)) return 0;
+            int v = Integer.parseInt(Files.readString(SELECTION_FILE).trim());
+            return v >= 0 && v < VARIANT_NAMES.length ? v : 0;
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    /**
+     * Selects a variant (picker click), persists the choice and rebuilds the
+     * live skin texture so the character model changes instantly.
+     */
+    public static void setSelectedVariant(int i) {
+        if (i < 0 || i >= VARIANT_NAMES.length || i == selected) return;
+        selected = i;
+        try {
+            Files.createDirectories(SELECTION_FILE.getParent());
+            Files.writeString(SELECTION_FILE, String.valueOf(selected));
+        } catch (Throwable ignored) { }
+        SkinTexture a = active;
+        if (a != null) a.rebuild();
+    }
 
     // ---- Steve palette --------------------------------------------------------
     private static final int[] HAIR      = {56, 40, 22};
@@ -40,14 +99,9 @@ public final class SkinTexture {
     private final int textureId;
 
     public SkinTexture() {
-        ByteBuffer px = loadCustomSkin();
-        boolean custom = px != null;
-        if (!custom) {
-            px = paintDefaultSkin();
-        }
-        System.out.println(custom
-                ? "Skin: custom skins/player.png"
-                : "Skin: built-in Steve (drop a 64x64 skins/player.png to override)");
+        ByteBuffer px = pixelsForVariant(selected);
+        System.out.println("Skin: " + variantName(selected));
+        active = this;
 
         textureId = GL11.glGenTextures();
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, textureId);
@@ -57,6 +111,46 @@ public final class SkinTexture {
         GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_NEAREST);
         GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_S, GL13.GL_CLAMP_TO_EDGE);
         GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_WRAP_T, GL13.GL_CLAMP_TO_EDGE);
+        MemoryUtil.memFree(px);
+    }
+
+    /**
+     * Pixels for one variant id: Custom = skins/player.png (file override,
+     * then the bundled sheet) with the procedural paint fallback; the other
+     * variants decode bundled 64x64 vanilla-layout sheets directly (no remap
+     * needed - the renderer already samples the vanilla UV regions).
+     */
+    private static ByteBuffer pixelsForVariant(int variant) {
+        String res = variant >= 0 && variant < VARIANT_RESOURCES.length
+                ? VARIANT_RESOURCES[variant] : null;
+        if (res != null) {
+            try (java.io.InputStream in = SkinTexture.class.getResourceAsStream(res)) {
+                if (in != null) {
+                    ByteBuffer img = decodeSkin(in.readAllBytes());
+                    if (img != null) return img;
+                }
+            } catch (Exception e) {
+                System.err.println("Could not read " + res + ": " + e);
+            }
+        }
+        ByteBuffer custom = loadCustomSkin();
+        return custom != null ? custom : paintDefaultSkin();
+    }
+
+    /**
+     * Re-uploads the CURRENTLY SELECTED variant into the existing texture id.
+     * CharacterRenderer cached the texture id (not the pixels), so the model
+     * re-skins instantly with no re-creation of the renderer.
+     */
+    private void rebuild() {
+        ByteBuffer px = pixelsForVariant(selected);
+        try {
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, textureId);
+            GL11.glTexImage2D(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGBA8, SIZE, SIZE, 0,
+                    GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, px);
+        } catch (Throwable t) {
+            System.err.println("Skin rebuild failed: " + t);
+        }
         MemoryUtil.memFree(px);
     }
 

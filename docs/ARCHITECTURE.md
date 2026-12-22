@@ -47,8 +47,9 @@ deliberate deviations. Package root: `com.mineclone`.
 4. **Compression** — chunk records use gzip+RLE from the JDK instead of
    adding Zstandard/LZ4 dependencies (no external dependency policy;
    region sizes are tiny since only edited chunks are stored).
-5. **Audio** — not implemented (file 03 section 9). The event bus already
-   carries the events audio would hook into; OpenAL is future work.
+5. **Audio** — fully implemented (SoundManager: javax.sound, 6 volume
+   channels, 3D panning, ambient loops). The event bus carries the events
+   the audio engine hooks into.
 6. **Structures** — ruins are placed chunk-locally with a region-seeded
    hash and a footprint that always fits inside one chunk, guaranteeing
    order-independent generation (the spec's cross-chunk rule).

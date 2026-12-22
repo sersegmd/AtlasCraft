@@ -21,10 +21,12 @@ import java.util.Map;
  * the classic proportions (200x20 buttons, 182x22 hotbar, 18x18 slots) at
  * any window size with pixel-art sharpness.
  *
- * Provides: batched colored quads, bitmap text (stb_easy_font) with optional
- * rotation, single textured quads and arbitrary-corner textured quads (used
- * for the isometric block icons), pixel-sprite rendering from string
- * bitmaps, and an invert-blend mode for the crosshair.
+ * Provides: batched colored quads, vanilla bitmap text (McFont, the classic
+ * 8x8 glyph sheet - falls back to stb_easy_font when the sheet is missing)
+ * with optional rotation and vanilla shadows, single textured quads and
+ * arbitrary-corner textured quads (used for the isometric block icons),
+ * pixel-sprite rendering from string bitmaps, and an invert-blend mode for
+ * the crosshair.
  */
 public final class UiRenderer {
     private static final String VS = """
@@ -79,6 +81,8 @@ public final class UiRenderer {
 
     private final TextureAtlas atlas;
     private final Matrix4f ortho = new Matrix4f();
+    /** Vanilla bitmap font (null => stb_easy_font fallback). */
+    private final McFont font = McFont.get();
     private float[] batch = new float[8192];
     private int batchN = 0;
     private int fbw, fbh;
@@ -87,6 +91,24 @@ public final class UiRenderer {
     // Dynamic textured quad batch: pos(2) + uv(2) per vertex
     private float[] texBatch = new float[4096];
     private int texBatchN = 0;
+
+    // D1: persistent staging buffers for flush()/flushTex()
+    private java.nio.FloatBuffer batchBuf = MemoryUtil.memAllocFloat(8192);
+    private java.nio.FloatBuffer texBatchBuf = MemoryUtil.memAllocFloat(4096);
+
+    /** Returns the staging buffer able to hold {@code src.length} floats
+     *  (reallocated only when the batch outgrew the current capacity). */
+    private java.nio.FloatBuffer stageFloat(java.nio.FloatBuffer current, float[] src) {
+        if (current.capacity() < src.length) {
+            MemoryUtil.memFree(current);
+            java.nio.FloatBuffer bigger = MemoryUtil.memAllocFloat(src.length * 2);
+            if (current == batchBuf) batchBuf = bigger;
+            else texBatchBuf = bigger;
+            current = bigger;
+        }
+        current.clear();
+        return current;
+    }
 
     public UiRenderer(TextureAtlas atlas) {
         this.atlas = atlas;
@@ -191,12 +213,13 @@ public final class UiRenderer {
     /** Draws (and flushes) everything batched so far. */
     public void flush() {
         if (batchN == 0) return;
-        java.nio.FloatBuffer buf = MemoryUtil.memAllocFloat(batchN);
+        // D1: reuse one persistent direct buffer (the old code allocated and
+        // freed a native FloatBuffer on EVERY flush, every frame)
+        java.nio.FloatBuffer buf = stageFloat(batchBuf, batch);
         buf.put(batch, 0, batchN).flip();
         GL30.glBindVertexArray(quadVao);
         GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, quadVbo);
         GL15.glBufferData(GL15.GL_ARRAY_BUFFER, buf, GL15.GL_STREAM_DRAW);
-        MemoryUtil.memFree(buf);
         ui.use();
         ui.setMat4("uOrtho", ortho);
         GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, batchN / 6);
@@ -206,15 +229,24 @@ public final class UiRenderer {
 
     // ---- Text -------------------------------------------------------------------
 
-    /** Adds bitmap text (GUI units; glyph bitmap scaled by {@code fScale}). */
+    /**
+     * Adds text (GUI units; glyph bitmap scaled by {@code fScale}). Uses the
+     * vanilla bitmap font when its sheet loaded; no shadow (callers that
+     * want the classic shadow use {@link #textShadowed}).
+     */
     public void text(float x, float y, String s, float fScale,
                      float r, float g, float b, float a) {
         textRotated(x, y, s, fScale, 0, r, g, b, a);
     }
 
-    /** Bitmap text rotated by {@code angleDeg} around its top-left corner. */
+    /** Text rotated by {@code angleDeg} around its top-left corner. */
     public void textRotated(float x, float y, String s, float fScale, float angleDeg,
                             float r, float g, float b, float a) {
+        if (font != null) {
+            font.drawRotated(this, x, y, s, fScale, angleDeg, r, g, b, a);
+            return;
+        }
+        // Fallback: stb_easy_font quads in the colored batch.
         fontBuf.clear();
         int quads = STBEasyFont.stb_easy_font_print(0, 0, s, null, fontBuf);
         fontBuf.position(0);
@@ -240,14 +272,31 @@ public final class UiRenderer {
         }
     }
 
+    /**
+     * Vanilla shadowed text: a copy at (+1, +1) in color/4 first, then the
+     * main pass. This is how every classic HUD/menu string is drawn.
+     */
+    public void textShadowed(float x, float y, String s, float fScale,
+                             float r, float g, float b, float a) {
+        if (font != null) {
+            font.drawShadowed(this, x, y, s, fScale, r, g, b, a);
+            return;
+        }
+        text(x + 1, y + 1, s, fScale, r * 0.25f, g * 0.25f, b * 0.25f, a);
+        text(x, y, s, fScale, r, g, b, a);
+    }
+
     /** Width of a string in GUI units at the given font scale. */
     public float textWidth(String s, float fScale) {
+        if (font != null) return font.width(s, fScale);
         return STBEasyFont.stb_easy_font_width(s) * fScale;
     }
 
     /** Static twin of {@link #textWidth} for code that has no renderer handy
      *  (the in-game OS computes taskbar button sizes during the input phase). */
     public static float measure(String s, float fScale) {
+        McFont f = McFont.get();
+        if (f != null) return f.width(s, fScale);
         return org.lwjgl.stb.STBEasyFont.stb_easy_font_width(s) * fScale;
     }
 
@@ -255,6 +304,12 @@ public final class UiRenderer {
     public void textCentered(float y, String s, float fScale,
                              float r, float g, float b, float a) {
         text((guiW() - textWidth(s, fScale)) / 2f, y, s, fScale, r, g, b, a);
+    }
+
+    /** Centers a vanilla-shadowed string on the screen. */
+    public void textCenteredShadowed(float y, String s, float fScale,
+                                     float r, float g, float b, float a) {
+        textShadowed((guiW() - textWidth(s, fScale)) / 2f, y, s, fScale, r, g, b, a);
     }
 
     // ---- Textured primitives -----------------------------------------------------
@@ -284,12 +339,11 @@ public final class UiRenderer {
     /** Draws the queued textured quads (public: HUD interleaves quad batches). */
     public void flushTex() {
         if (texBatchN == 0) return;
-        java.nio.FloatBuffer buf = MemoryUtil.memAllocFloat(texBatchN);
+        java.nio.FloatBuffer buf = stageFloat(texBatchBuf, texBatch);
         buf.put(texBatch, 0, texBatchN).flip();
         GL30.glBindVertexArray(texVao);
         GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, texVbo);
         GL15.glBufferData(GL15.GL_ARRAY_BUFFER, buf, GL15.GL_STREAM_DRAW);
-        MemoryUtil.memFree(buf);
         tex.use();
         tex.setMat4("uOrtho", ortho);
         tex.set("uAtlas", 0);

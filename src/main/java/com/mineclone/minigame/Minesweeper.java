@@ -57,21 +57,20 @@ public final class Minesweeper implements Apps.App {
     /** Fastest win time in seconds this session (MineOS stores it). */
     public int getBest() { return best; }
 
-    private void restart() {
-        java.util.Arrays.fill(mine, 0);
-        java.util.Arrays.fill(adj, 0);
-        java.util.Arrays.fill(st, 0);
-        started = false;
-        won = false;
-        lost = false;
-        time = 0;
-        flags = 0;
-        openCount = 0;
+    /** MineOS notifies the real content size at open/maximize so the
+     *  cell-under-mouse math in handleInput is correct from frame 1. */
+    @Override public void onResize(float w, float h) {
+        this.w = w; this.h = h;
     }
 
     // ---- board helpers ---------------------------------------------------------
 
     private int idx(int x, int y) { return y * W + x; }
+
+    /** Board origin inside the content rect - one source of truth shared by
+     *  handleInput's cell picking, the render pass and the QA cell rects. */
+    private float gridX() { return (w - cellSize() * W) / 2f; }
+    private float gridY() { return 20f + (h - 26f - cellSize() * H) / 2f; }
 
     private void placeMines(int safeX, int safeY) {
         int placed = 0;
@@ -155,9 +154,9 @@ public final class Minesweeper implements Apps.App {
         boolean leftClick = in.consumeMouseLeftPress();
         if (!leftClick && !rightClick && !flagKey) return;
 
-        // cell under the mouse (layout matches render)
+        // cell under the mouse (layout matches render via gridX/gridY)
         float cs = cellSize();
-        float gx = (w - cs * W) / 2f, gy = 20f + (h - 26f - cs * H) / 2f;
+        float gx = gridX(), gy = gridY();
         int cx = (int) ((float) (m[0] - gx) / cs);
         int cy = (int) ((float) (m[1] - gy) / cs);
         if (cx < 0 || cy < 0 || cx >= W || cy >= H) return;
@@ -178,6 +177,18 @@ public final class Minesweeper implements Apps.App {
         checkWin();
     }
 
+    private void restart() {
+        java.util.Arrays.fill(mine, 0);
+        java.util.Arrays.fill(adj, 0);
+        java.util.Arrays.fill(st, 0);
+        started = false;
+        won = false;
+        lost = false;
+        time = 0;
+        flags = 0;
+        openCount = 0;
+    }
+
     @Override public void update(float dt) {
         if (!won && !lost && started) time += dt;
     }
@@ -187,12 +198,26 @@ public final class Minesweeper implements Apps.App {
         return Math.max(9f, Math.min((w - 8f) / W, (h - 26f) / H));
     }
 
+    // ---- QA accessors (headless: com.mineclone.qa.R3D drives these) ----
+
+    public int qaState(int x, int y) { return st[idx(x, y)]; }
+    public int qaOpenCount() { return openCount; }
+    public int qaFlags() { return flags; }
+    public boolean qaWon() { return won; }
+    public boolean qaLost() { return lost; }
+    /** QA: content-local rect {x, y, w, h} of cell (cx, cy) - identical to
+     *  the layout handleInput + render both derive from cellSize(). */
+    public float[] qaCellRect(int cx, int cy) {
+        float cs = cellSize();
+        return new float[] {gridX() + cx * cs, gridY() + cy * cs, cs, cs};
+    }
+
     @Override public void render(UiRenderer ui, TextureAtlas atlas, float x, float y, float ww, float hh) {
         w = ww; h = hh;
         Apps.panel(ui, x, y, w, h);
         float cs = cellSize();
-        float gx = x + (w - cs * W) / 2f;
-        float gy = y + 20f + (h - 26f - cs * H) / 2f;
+        float gx = x + gridX();
+        float gy = y + gridY();
 
         // header: mine counter + timer
         String mLeft = String.valueOf(MINES - flags);

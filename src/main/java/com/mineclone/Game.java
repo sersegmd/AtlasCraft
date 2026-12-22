@@ -2,7 +2,10 @@ package com.mineclone;
 
 import com.mineclone.audio.SoundManager;
 import com.mineclone.data.VanillaData;
+import com.mineclone.render.McAssets;
+import com.mineclone.render.McUi;
 import com.mineclone.render.SpriteTexture;
+import com.mineclone.render.Tooltips;
 import com.mineclone.minigame.MineOS;
 import com.mineclone.entity.ArrowEntity;
 import com.mineclone.entity.ItemEntity;
@@ -12,9 +15,14 @@ import com.mineclone.entity.RemotePlayer;
 import com.mineclone.input.Input;
 import com.mineclone.inventory.Crafting;
 import com.mineclone.inventory.Inventory;
+import com.mineclone.inventory.ItemBehavior;
 import com.mineclone.inventory.Items;
 import com.mineclone.inventory.ItemStack;
 import com.mineclone.minigame.MiniCraft;
+import com.mineclone.world.CommandBlocks;
+import com.mineclone.world.Hoppers;
+import com.mineclone.world.MobSpawns;
+import com.mineclone.world.MusicBlocks;
 import com.mineclone.net.NetClient;
 import com.mineclone.net.RemoteClient;
 import com.mineclone.net.Server;
@@ -26,6 +34,7 @@ import com.mineclone.player.Vitals;
 import com.mineclone.render.CharacterRenderer;
 import com.mineclone.render.CloudRenderer;
 import com.mineclone.render.EntityRenderer;
+import com.mineclone.render.HudOverlay;
 import com.mineclone.render.ItemRenderer;
 import com.mineclone.render.MobRenderer;
 import com.mineclone.render.Particles;
@@ -47,6 +56,7 @@ import org.joml.Matrix4f;
 import org.lwjgl.glfw.GLFW;
 import org.lwjgl.glfw.GLFWVidMode;
 import org.lwjgl.opengl.GL11;
+import org.lwjgl.stb.STBImageWrite;
 import org.lwjgl.system.MemoryUtil;
 
 import java.nio.DoubleBuffer;
@@ -57,6 +67,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 
 /**
  * Game orchestrator: owns the world, player, inventory, mobs and network
@@ -66,7 +77,7 @@ import java.util.Random;
 public final class Game {
     private static final double STEP = 1.0 / 60.0;
 
-    public enum Mode { TITLE, CREATE, MULTIPLAYER, OPTIONS, KEYS, PLAY, PAUSE, INV, CHAT, DEAD, COMPUTER }
+    public enum Mode { TITLE, WORLDS, CREATE, MULTIPLAYER, OPTIONS, KEYS, PLAY, PAUSE, INV, CHAT, DEAD, COMPUTER, ADVANCEMENTS, STATISTICS }
 
     // ---- Core ---------------------------------------------------------------
     private final long window;
@@ -107,6 +118,26 @@ public final class Game {
     /** Mode picked on the Create New World screen. */
     private GameMode createMode = GameMode.SURVIVAL;
     private Difficulty createDifficulty = Difficulty.NORMAL;
+    /** World type picked on the Create New World screen ("default"/"flat"). */
+    private String createWorldType = WorldGen.TYPE_DEFAULT;
+    /** Where the Create screen's Back button returns to (title or worlds list). */
+    private String createReturn = "title";
+
+    // ---- Select World screen (singleplayer world list) -----------------------
+    private java.util.List<SaveManager.WorldInfo> worldList = new ArrayList<>();
+    private int selectedWorld = -1;
+    /** First Delete click arms the button, the second click really deletes. */
+    private boolean deleteArmed = false;
+    private int worldsScroll = 0;
+    private final java.util.List<float[]> worldRowRects = new ArrayList<>();
+    /** Search box text (live case-insensitive filter on the world name). */
+    private final StringBuilder worldsSearch = new StringBuilder();
+    /** The search-filtered view of worldList the list renders. */
+    private java.util.List<SaveManager.WorldInfo> worldView = new ArrayList<>();
+    /** Rows the list showed last frame (scroll math in the input phase). */
+    private int worldsVisibleRows = 4;
+    /** Active Create screen tab: 0 = Game, 1 = World, 2 = More. */
+    private int createTab = 0;
     private Difficulty difficulty = Difficulty.NORMAL;
     private String worldName = "";
     /** The computer session currently on screen (null when closed). */
@@ -129,7 +160,7 @@ public final class Game {
     }
 
     /** Pickup-driven achievements (first log, cobble, iron, diamond). */
-    private void achievementForPickup(byte id) {
+    private void achievementForPickup(int id) {
         if (id == Block.LOG) achieve("wood", "Getting Wood");
         else if (id == Block.COBBLE || id == Block.STONE) achieve("stone", "Stone Age");
         else if (id == Block.COAL_ORE) achieve("coal", "Fuel for the fire");
@@ -158,6 +189,8 @@ public final class Game {
     private ItemStack[] openChest = null;
     private World.FurnaceState openFurnace = null;
     private double furnaceSoundTimer = 0;
+    /** A7: client-side timer that periodically re-requests the open furnace. */
+    private double containerSyncTimer = 0;
 
     // ---- Networking ----------------------------------------------------------
     private Server server;          // non-null when hosting ("Open to LAN")
@@ -268,12 +301,80 @@ public final class Game {
 
     // ---- Held item animations + bow (spec: hand/item animation set) ----------
     private float equipProgress = 1f;     // 0..1 item-switch dip (1 = ready)
-    private byte lastHeldId = -2;         // last seen held id (dip on change)
+    private int lastHeldId = -2;          // last seen held id (dip on change)
     private float bowDraw = -1f;          // -1 = not drawing, else charge seconds
     private final List<ArrowEntity> arrows = new ArrayList<>();
 
     // ---- Weather --------------------------------------------------------------
     public final Weather weather = new Weather();
+
+    // ---- R3-B book GUI (held-stack pages; opened by ItemBehavior) -------------
+    private ItemStack openBookStack = null;      // the held book being edited/read
+    private boolean bookReadOnly = false;
+    private int bookPage = 0;
+    private final StringBuilder bookEdit = new StringBuilder();
+
+    /** Global hook: the last frame's GUI-unit viewport (input routing uses the
+     *  same coordinates the draw pass gave HudOverlay). */
+    private int lastGuiW = Config.WIN_W, lastGuiH = Config.WIN_H;
+
+    // ---- Containers (26.2 additions) ----------------------------------------
+    private static final int CONTAINER_ENCHANT = 3;
+    private static final int CONTAINER_BREWING = 4;
+    private static final int CONTAINER_TRADE = 5;
+    private static final int CONTAINER_CREATIVE = 6;
+    /** R3: small/generic containers drawn procedurally (hopper buffer 5,
+     *  backpack/shulker-item/cart inventories whose array length differs). */
+    private static final int CONTAINER_SMALL = 7;
+    private String smallContainerTitle = "Container";
+
+    // ---- Slot kinds (hit-test pass) -----------------------------------------
+    // 0 hotbar, 1 storage, 2 craft 2x2, 3 result, 4 craft 3x3, 5 legacy palette,
+    // 6 armor, 7 chest, 8 furnace + the 26.2 kinds below.
+    private static final int SLOT_ENCHANT_ITEM = 9;
+    private static final int SLOT_BREW_BOTTLE = 10;
+    private static final int SLOT_BREW_INGREDIENT = 11;
+    private static final int SLOT_BREW_FUEL = 12;
+    private static final int SLOT_CREATIVE_GRID = 13;
+
+    // ---- Enchanting ---------------------------------------------------------
+    private ItemStack enchantItem = ItemStack.EMPTY;
+    private int enchantShelves = 0;
+    private final List<float[]> enchantOptionRects = new ArrayList<>();
+
+    // ---- Brewing ------------------------------------------------------------
+    private final ItemStack[] brewBottles = filledSlots(3);
+    private ItemStack brewIngredient = ItemStack.EMPTY;
+    private ItemStack brewFuel = ItemStack.EMPTY;
+    private float brewProgress = 0;          // 0..1 per operation
+    private int brewFuelOps = 0;             // remaining operations (1 redstone = 2)
+
+    // ---- Villager trading ---------------------------------------------------
+    private Mob tradeMob = null;
+    private final List<float[]> tradeRowRects = new ArrayList<>();
+
+    // ---- Minecarts ----------------------------------------------------------
+    private final List<com.mineclone.entity.Minecart> carts = new ArrayList<>();
+    private com.mineclone.entity.Minecart ridingCart = null;
+
+    // ---- R3-A rides: horse/camel + boat (same pattern as ridingCart) --------
+    private Mob ridingMob = null;
+    private com.mineclone.entity.Boat ridingBoat = null;
+
+    // ---- Creative grid screen (26.2 redesign of the creative inventory) -----
+    private int creativeCat = 0;             // active tab 0..6
+    private int creativePage = 0;            // page inside the active tab
+    private final List<List<Integer>> creativeCats = new ArrayList<>();
+
+    // ---- Recipe book (crafting table + furnace) -----------------------------
+    private boolean recipeBookOpen = false;
+    private int recipeBookScroll = 0;
+    private float recipeBookFlash = 0;       // red flash timer after a failed fill
+    private ItemStack[] bookGridSave = null; // 3x3 grid snapshot taken when the book opened
+    private ItemStack bookFurnaceSave = null;// furnace input snapshot taken when the book opened
+    private float[] bookButtonRect = null;
+    private float[] bookUpRect = null, bookDownRect = null;
+    private final List<float[]> bookRowRects = new ArrayList<>();
 
     // ---- Creative palette (inventory screen) ----------------------------------
     private int palettePage = 0;
@@ -293,7 +394,9 @@ public final class Game {
         "Try F3!", "Made of blocks!",
         "Free range terrain!", "Don't dig straight down!",
         "Now in windowed mode!", "LAN parties welcome!", "Beware of zombies!",
-        "As seen in screenshots!", "Blocktastic!"
+        "As seen in screenshots!", "Blocktastic!",
+        "AtlasCraft!", "100% vanilla vibes!", "One block at a time!",
+        "Handcrafted menus!", "Zero creepers... probably!", "Voxels ahoy!"
     };
 
     // ---- Rendering ----------------------------------------------------------
@@ -365,6 +468,16 @@ public final class Game {
         return Options.get().renderDistance();
     }
 
+    /**
+     * The render distance the engine ACTUALLY uses: the slider value clamped
+     * by the heap-honest cap ({@link Options#heapCapRd}). The slider may ask
+     * for 128 chunks, but the engine only streams what memory can hold - F3
+     * shows both numbers, and fog + streaming follow the effective value.
+     */
+    private int effRd() {
+        return Math.min(rd(), Options.heapCapRd());
+    }
+
     private void giveStarterKit() {
         inv.add(Block.LOG, 8);
         inv.add(Block.TORCH, 12);
@@ -399,6 +512,23 @@ public final class Game {
         // audio: built after GL so startup order stays deterministic
         sound = new SoundManager();
         Options.get().applyToAudio(sound);
+        // ---- R3 integration sinks (one-time wiring) --------------------------
+        MobSpawns.soundSink = (n, v, x, y, z) ->
+                sound.play3D(SoundManager.Channel.PLAYERS, n, v, x, y, z);
+        MobSpawns.toastSink = msg -> {
+            toast(msg);
+            addChat(null, msg);
+            if (msg.contains("Raid")) {
+                HudOverlay.onRaidEvent(msg.contains("defeated") ? "raid end" : "raid start");
+            }
+        };
+        MobSpawns.leadPosSink = holder -> new double[] {
+                player.x, player.y + 1.4, player.z };
+        MusicBlocks.audio = sound;
+        CommandBlocks.executor = line -> {
+            for (String s : executeCommand(line)) addChat(null, s);
+        };
+        com.mineclone.data.Stats.wire();   // alpha 0.2.6 statistics screen
     }
 
     public boolean tryLoadSave() {
@@ -441,15 +571,26 @@ public final class Game {
         if (qaCreateArg == null) return;
         String name = qaCreateArg;
         String seed = "";
+        String type = "";
         int i = qaCreateArg.indexOf(';');
         if (i >= 0) {
             name = qaCreateArg.substring(0, i);
             seed = qaCreateArg.substring(i + 1).trim();
+            int j = seed.indexOf(';');
+            if (j >= 0) {
+                type = seed.substring(j + 1).trim();   // "flat" or "default"
+                seed = seed.substring(0, j).trim();
+            }
         }
         nameInput.setLength(0);
         nameInput.append(name);
         seedInput.setLength(0);
         seedInput.append(seed);
+        if (WorldGen.TYPE_FLAT.equals(type) || "flat".equalsIgnoreCase(type)) {
+            createWorldType = WorldGen.TYPE_FLAT;
+        } else if (WorldGen.TYPE_DEFAULT.equals(type) || "default".equalsIgnoreCase(type)) {
+            createWorldType = WorldGen.TYPE_DEFAULT;
+        }
         qaCreateEnter = true;
     }
 
@@ -465,19 +606,19 @@ public final class Game {
         Chunk c = new Chunk(Math.floorDiv(bx, Chunk.SIZE), Math.floorDiv(bz, Chunk.SIZE));
         world.gen().generate(c);
         int lx = bx - c.worldX, lz = bz - c.worldZ;
-        byte feet = c.get(lx, by, lz), head = c.get(lx, by + 1, lz);
-        byte below = c.get(lx, by - 1, lz);
+        int feet = c.get(lx, by, lz), head = c.get(lx, by + 1, lz);
+        int below = c.get(lx, by - 1, lz);
         int solid = 0;
         for (int y = by - 1; y >= 0 && by - y < 12; y--) {
-            byte b = c.get(lx, y, lz);
+            int b = c.get(lx, y, lz);
             if (b != Block.AIR && b != Block.WATER) { solid = by - y - 1; break; }
         }
         System.out.printf("[qa-create] world='%s' seed=%d pos=%.1f/%.1f/%.1f"
                         + " feet=%d head=%d below=%d dropToSolid=%d"
-                        + " hp=%d hunger=%d mode=%s diff=%s%n",
+                        + " hp=%d hunger=%d mode=%s diff=%s type=%s%n",
                 worldName, world.seed(), player.x, player.y, player.z,
                 feet, head, below, solid, vitals.hp, vitals.hunger,
-                gameMode, difficulty.label);
+                gameMode, difficulty.label, world.worldType());
         StringBuilder kit = new StringBuilder("[qa-create] hotbar:");
         for (int i = 0; i < 9; i++) {
             ItemStack s = inv.slots[i];
@@ -497,20 +638,136 @@ public final class Game {
 
     /** QA: nearest deterministic village (region spiral around the player). */
     private WorldGen.Village qaNearestVillage() {
+        double[] loc = locateStructure("village");
+        if (loc == null) return null;
+        return world.gen().villageInRegion(
+                Math.floorDiv((int) loc[0], Chunk.SIZE * Config.VILLAGE_REGION_CHUNKS),
+                Math.floorDiv((int) loc[2], Chunk.SIZE * Config.VILLAGE_REGION_CHUNKS));
+    }
+
+    // ---- alpha 0.2.6: /locate + /tp structure commands -----------------------
+
+    /** Accepts "0.5", "-12", "3" ... (for /tp structure-vs-coordinates). */
+    private static boolean isNumber(String s) {
+        if (s == null || s.isEmpty()) return false;
+        try { Double.parseDouble(s); return true; }
+        catch (NumberFormatException e) { return false; }
+    }
+
+    /** Canonical structure names accepted by /locate and /tp. */
+    static final String[] LOCATE_KINDS = {
+            "village", "castle", "temple", "shipwreck", "mineshaft", "ravine" };
+
+    /**
+     * Finds the nearest structure of the given kind by scanning region cells
+     * in expanding rings around the player (pure generator rolls, memoized
+     * by WorldGen so the scans are cheap). Returns {x, y, z} or null.
+     * y = structure base ground level (+1 to stand on).
+     */
+    private double[] locateStructure(String kindRaw) {
+        if (world.gen() == null) return null;
+        String kind = kindRaw == null ? "village" : kindRaw.toLowerCase();
+        // normalize common aliases
+        switch (kind) {
+            case "deserttemple", "desert_temple", "pyramid" -> kind = "temple";
+            case "stronghold" -> kind = "castle";
+            case "wreck" -> kind = "shipwreck";
+            case "mine" -> kind = "mineshaft";
+            default -> { }
+        }
+        WorldGen g = world.gen();
         int pcx = Math.floorDiv((int) Math.floor(player.x), Chunk.SIZE);
         int pcz = Math.floorDiv((int) Math.floor(player.z), Chunk.SIZE);
-        int prx = Math.floorDiv(pcx, Config.VILLAGE_REGION_CHUNKS);
-        int prz = Math.floorDiv(pcz, Config.VILLAGE_REGION_CHUNKS);
-        for (int ring = 0; ring < 16; ring++) {
-            for (int dx = -ring; dx <= ring; dx++) {
-                for (int dz = -ring; dz <= ring; dz++) {
-                    if (Math.max(Math.abs(dx), Math.abs(dz)) != ring) continue;
-                    WorldGen.Village v = world.gen().villageInRegion(prx + dx, prz + dz);
-                    if (v != null) return v;
+        // ring scan covers ~40k blocks for 16 rings on the largest region
+        switch (kind) {
+            case "village" -> {
+                int prx = Math.floorDiv(pcx, Config.VILLAGE_REGION_CHUNKS);
+                int prz = Math.floorDiv(pcz, Config.VILLAGE_REGION_CHUNKS);
+                double best = Double.MAX_VALUE;
+                WorldGen.Village bestV = null;
+                for (int ring = 0; ring < 24; ring++) {
+                    for (int dx = -ring; dx <= ring; dx++) {
+                        for (int dz = -ring; dz <= ring; dz++) {
+                            if (Math.max(Math.abs(dx), Math.abs(dz)) != ring) continue;
+                            WorldGen.Village v = g.villageInRegion(prx + dx, prz + dz);
+                            if (v == null) continue;
+                            double d = Math.pow(v.cx - player.x, 2)
+                                     + Math.pow(v.cz - player.z, 2);
+                            if (d < best) { best = d; bestV = v; }
+                        }
+                    }
+                    if (bestV != null && ring >= 2) break;   // close ring done
                 }
+                return bestV == null ? null
+                        : new double[] {bestV.cx + 0.5, bestV.baseY + 1, bestV.cz + 0.5};
             }
+            case "temple", "shipwreck", "castle" -> {
+                int region = kind.equals("temple") ? 60
+                        : kind.equals("shipwreck") ? 40 : 80;
+                int prx = Math.floorDiv(pcx, region);
+                int prz = Math.floorDiv(pcz, region);
+                double best = Double.MAX_VALUE;
+                int[] bestS = null;
+                for (int ring = 0; ring < 6; ring++) {
+                    for (int dx = -ring; dx <= ring; dx++) {
+                        for (int dz = -ring; dz <= ring; dz++) {
+                            if (Math.max(Math.abs(dx), Math.abs(dz)) != ring) continue;
+                            int[] s = kind.equals("temple") ? g.templeInRegion(prx + dx, prz + dz)
+                                    : kind.equals("shipwreck") ? g.shipwreckInRegion(prx + dx, prz + dz)
+                                    : g.castleInRegion(prx + dx, prz + dz);
+                            if (s == null) continue;
+                            double d = Math.pow(s[0] - player.x, 2) + Math.pow(s[1] - player.z, 2);
+                            if (d < best) { best = d; bestS = s; }
+                        }
+                    }
+                    if (bestS != null && ring >= 1) break;
+                }
+                return bestS == null ? null
+                        : new double[] {bestS[0] + 0.5, bestS[2] + 1, bestS[1] + 0.5};
+            }
+            case "mineshaft", "ravine" -> {
+                int region = kind.equals("mineshaft") ? 16 : 30;
+                int prx = Math.floorDiv(pcx, region);
+                int prz = Math.floorDiv(pcz, region);
+                double best = Double.MAX_VALUE;
+                Object bestS = null;
+                for (int ring = 0; ring < 8; ring++) {
+                    for (int dx = -ring; dx <= ring; dx++) {
+                        for (int dz = -ring; dz <= ring; dz++) {
+                            if (Math.max(Math.abs(dx), Math.abs(dz)) != ring) continue;
+                            Object s = kind.equals("mineshaft")
+                                    ? g.mineshaftInRegion(prx + dx, prz + dz)
+                                    : g.ravineInRegion(prx + dx, prz + dz);
+                            if (s == null) continue;
+                            // center from the structure's own geometry
+                            int sx, sz;
+                            if (s instanceof WorldGen.Mineshaft ms) {
+                                int[] cor = ms.corridors.length > 0
+                                        ? ms.corridors[0] : ms.room;
+                                sx = (cor[0] + cor[2]) / 2;
+                                sz = (cor[1] + cor[3]) / 2;
+                            } else {
+                                WorldGen.Ravine rv = (WorldGen.Ravine) s;
+                                sx = rv.cx;
+                                sz = rv.cz;
+                            }
+                            double d = Math.pow(sx - player.x, 2) + Math.pow(sz - player.z, 2);
+                            if (d < best) { best = d; bestS = s; }
+                        }
+                    }
+                    if (bestS != null && ring >= 1) break;
+                }
+                if (bestS == null) return null;
+                if (bestS instanceof WorldGen.Mineshaft ms) {
+                    int[] cor = ms.corridors.length > 0 ? ms.corridors[0] : ms.room;
+                    return new double[] {(cor[0] + cor[2]) / 2.0 + 0.5,
+                            ms.baseY + 1, (cor[1] + cor[3]) / 2.0 + 0.5};
+                }
+                WorldGen.Ravine rv = (WorldGen.Ravine) bestS;
+                return new double[] {rv.cx + 0.5, rv.bottomY + 1, rv.cz + 0.5};
+            }
+            default -> { return null; }
         }
-        return null;
     }
 
     /** CLI-provided view angles; buildTestScene keeps them instead of its
@@ -532,10 +789,30 @@ public final class Game {
         switch (m) {
             case "inv" -> { gotoMode(Mode.INV); setMouseCaptured(false); }
             case "inv3" -> { table3 = true; updateCraftResult(); gotoMode(Mode.INV); setMouseCaptured(false); }
+            case "recipebook" -> {           // QA: crafting table + open recipe book
+                table3 = true;
+                updateCraftResult();
+                gotoMode(Mode.INV);
+                setMouseCaptured(false);
+                if (!recipeBookOpen) toggleRecipeBook();
+            }
             case "chat" -> { gotoMode(Mode.CHAT); }
             case "pause" -> { gotoMode(Mode.PAUSE); setMouseCaptured(false); }
+            case "advancements" -> {          // QA: pause -> advancements screen
+                if (!worldActive) { spawnPlayer(); worldActive = true; }
+                listScreenScroll = 0;
+                gotoMode(Mode.ADVANCEMENTS);
+                setMouseCaptured(false);
+            }
+            case "statistics" -> {            // QA: pause -> statistics screen
+                if (!worldActive) { spawnPlayer(); worldActive = true; }
+                com.mineclone.data.Stats.wire();
+                gotoMode(Mode.STATISTICS);
+                setMouseCaptured(false);
+            }
             case "dead" -> { vitals.hp = 0; gotoMode(Mode.DEAD); setMouseCaptured(false); }
             case "title" -> { startAtTitle(); }
+            case "worlds" -> { startAtTitle(); gotoMode(Mode.WORLDS); }
             case "create" -> { startAtTitle(); gotoMode(Mode.CREATE); }
             case "qacreate" -> {                 // F3 QA: open Create screen, prefill it,
                 startAtTitle();                   // and arm a simulated ENTER press
@@ -549,7 +826,7 @@ public final class Game {
                 qaContinueEnter = true;
             }
             case "multiplayer" -> { startAtTitle(); gotoMode(Mode.MULTIPLAYER); }
-            case "options" -> { startAtTitle(); optionsReturn = "title"; gotoMode(Mode.OPTIONS); }
+            case "options" -> { startAtTitle(); optionsReturn = "title"; optionsPage = 0; gotoMode(Mode.OPTIONS); }
             case "play" -> { gotoMode(Mode.PLAY); setMouseCaptured(true); }
             case "computer", "computermc", "computersnake", "computerpong",
                  "computergap", "computernotepad" -> {
@@ -597,7 +874,7 @@ public final class Game {
                 double px = player.x, py = player.y + 0.6, pz = player.z;
                 double[][] offs = {{1.5, 0.6, 0.5}, {1.9, 1.2, -0.4}, {-1.4, 0.9, 1.1},
                                  {-1.8, 0.5, -0.7}, {1.3, 1.5, 1.2}, {-1.1, 1.2, 0.3}};
-                byte[] ids = {Block.LOG, Items.STONE_PICKAXE, Block.BREAD,
+                int[] ids = {Block.LOG, Items.STONE_PICKAXE, Block.BREAD,
                                Items.ARROW, Block.SAND, Block.COBBLE};
                 for (int i = 0; i < offs.length; i++) {
                     ItemEntity drop = new ItemEntity(ids[i], 1,
@@ -608,34 +885,66 @@ public final class Game {
                 }
             }
             case "mobs" -> {                        // QA: one of each mob in front
-                double px = player.x, py = player.y, pz = player.z;
+                // alpha 0.2.6 lineup: synchronous chunks + a flat stone
+                // platform + cleared vegetation so every animal is readable
+                int pfx = (int) Math.floor(player.x);
+                int pfz = (int) Math.floor(player.z);
+                for (int cx = Math.floorDiv(pfx - 4, Chunk.SIZE);
+                     cx <= Math.floorDiv(pfx + 24, Chunk.SIZE); cx++) {
+                    for (int cz = Math.floorDiv(pfz - 12, Chunk.SIZE);
+                         cz <= Math.floorDiv(pfz + 12, Chunk.SIZE); cz++) {
+                        if (world.getChunk(cx, cz) == null) world.generateChunk(cx, cz);
+                    }
+                }
+                int gy = world.gen().heightAt(pfx, pfz);
+                // flatten + pave a wide viewing pad and strip ALL foliage
+                // (trees included) so the lineup is always fully readable
+                for (int dx = -3; dx <= 24; dx++) {
+                    for (int dz = -12; dz <= 12; dz++) {
+                        int bx = pfx + dx, bz = pfz + dz;
+                        for (int dy = gy + 1; dy <= gy + 10; dy++) {
+                            world.setBlock(bx, dy, bz, Block.AIR);
+                        }
+                        world.setBlock(bx, gy, bz, Block.STONE);
+                    }
+                }
+                double py = gy + 1;
+                double px = player.x, pz = player.z;
+                player.setPosition(pfx + 0.5, py + 2.2, pfz + 0.5,
+                        player.yaw, Math.toRadians(-4), false);
+                fallPeakY = player.y;
                 // horizontal forward/right vectors (yaw only)
                 double fx = -Math.sin(player.yaw), fz = -Math.cos(player.yaw);
                 double rx = Math.cos(player.yaw), rz = -Math.sin(player.yaw);
                 Mob.Type[] row0 = {Mob.Type.PIG, Mob.Type.SHEEP, Mob.Type.COW,
                                    Mob.Type.CHICKEN};
-                Mob.Type[] row1 = {Mob.Type.ZOMBIE, Mob.Type.SKELETON,
+                Mob.Type[] row1 = {Mob.Type.HORSE, Mob.Type.CAMEL, Mob.Type.LLAMA,
+                                   Mob.Type.WOLF};
+                Mob.Type[] row2 = {Mob.Type.ZOMBIE, Mob.Type.SKELETON,
                                    Mob.Type.CREEPER, Mob.Type.SPIDER};
-                double[] lat = {-3.9, -1.3, 1.3, 3.9};
-                double dist = 7.0;
+                Mob.Type[] row3 = {Mob.Type.CAT, Mob.Type.BEE,
+                                   Mob.Type.IRON_GOLEM, Mob.Type.SNOW_GOLEM};
+                double[] lat = {-4.2, -1.4, 1.4, 4.2};
+                double dist = 6.0;
                 String md = System.getenv("MOBS_DIST");
                 if (md != null) { try { dist = Double.parseDouble(md); } catch (NumberFormatException ignored) {} }
-                for (int i = 0; i < row0.length; i++) {
-                    double mx = px + fx * dist + rx * lat[i];
-                    double mz = pz + fz * dist + rz * lat[i];
-                    Mob mob = new Mob(row0[i], nextMobId++, mx, py + 1, mz);
-                    mob.yaw = (float) (player.yaw + Math.PI);   // face the camera
-                    mob.prevYaw = mob.yaw;                      // no spawn spin
-                    mobs.add(mob);
-                    mx = px + fx * (dist + 6) + rx * lat[i];
-                    mz = pz + fz * (dist + 6) + rz * lat[i];
-                    Mob mob2 = new Mob(row1[i], nextMobId++, mx, py + 1, mz);
-                    mob2.yaw = mob.yaw;
-                    mob2.prevYaw = mob2.yaw;
-                    mobs.add(mob2);
+                Mob.Type[][] rows = {row0, row1, row2, row3};
+                // clean parade: each row further out, no overlaps
+                double[] dists = {dist, dist + 4.5, dist + 9, dist + 13.5};
+                double[] lats = {0, 0, 0, 0};
+                for (int r = 0; r < rows.length; r++) {
+                    for (int i = 0; i < rows[r].length; i++) {
+                        double mx = px + fx * dists[r] + rx * (lat[i] + lats[r]);
+                        double mz = pz + fz * dists[r] + rz * (lat[i] + lats[r]);
+                        double spawnY = py + 0.1;
+                        if (rows[r][i] == Mob.Type.BEE) spawnY = py + 1.0;
+                        Mob mob = new Mob(rows[r][i], nextMobId++, mx, spawnY, mz);
+                        mob.yaw = (float) (player.yaw + Math.PI);   // face the camera
+                        mob.prevYaw = mob.yaw;                      // no spawn spin
+                        mobs.add(mob);
+                    }
                 }
                 qaFreezeMobs = true;            // QA: hold the lineup still
-                player.pitch = Math.toRadians(-8);
             }
             case "glass" -> {                       // QA: stained glass + ice wall
                 int bx = (int) Math.floor(player.x) + 3;
@@ -647,7 +956,7 @@ public final class Game {
                 if (gy > 0) {
                     for (int i = 0; i < 8; i++) {
                         world.setBlock(bx, gy + i / 4, bz + i % 4,
-                                (byte) (Block.STAINED_GLASS_WHITE + i));
+                                (Block.STAINED_GLASS_WHITE + i));
                     }
                     world.setBlock(bx + 1, gy, bz, Block.ICE);
                     world.setBlock(bx + 1, gy + 1, bz, Block.SEA_LANTERN);
@@ -745,7 +1054,7 @@ public final class Game {
                 // (never above lava: the classic lava lakes live at the bottom)
                 int cy = -1;
                 for (int y = Config.SEA_LEVEL - 20; y >= 12; y--) {
-                    byte floor = world.getBlock(fx, y - 1, fz);
+                    int floor = world.getBlock(fx, y - 1, fz);
                     if (world.getBlock(fx, y, fz) == Block.AIR
                             && world.getBlock(fx, y + 1, fz) == Block.AIR
                             && floor != Block.AIR && !Block.isLava(floor)
@@ -840,7 +1149,7 @@ public final class Game {
                 for (int dx = -1; dx <= 4; dx++) {
                     for (int dz = -6; dz <= 2; dz++) {
                         for (int dy = 0; dy <= 3; dy++) {
-                            byte b = world.getBlock(pfx + dx, pfy + dy, pfz + dz);
+                            int b = world.getBlock(pfx + dx, pfy + dy, pfz + dz);
                             if (b != Block.AIR && !Block.by(b).solid) {
                                 world.setBlock(pfx + dx, pfy + dy, pfz + dz, Block.AIR);
                             }
@@ -913,7 +1222,13 @@ public final class Game {
 
     private void applySaveData(SaveManager.SaveData d) {
         if (worldRenderer != null) worldRenderer.deleteAll();
+        // the world type must be set BEFORE reset: it selects the generator
+        world.setWorldType(d.worldType);
         world.reset(d.seed, d.edits);
+        // Flat worlds appear instantly (guarded internally - default worlds
+        // stream): pre-generate around where the player will be placed.
+        world.pregenerateAround(Math.floorDiv((int) Math.floor(d.px), Chunk.SIZE),
+                Math.floorDiv((int) Math.floor(d.pz), Chunk.SIZE), 8);
         world.networked = false;
         world.chests.clear();
         world.furnaces.clear();
@@ -947,6 +1262,13 @@ public final class Game {
             inv.set(i, d.inventory[i] == null ? ItemStack.EMPTY : d.inventory[i]);
         }
         world.chests.putAll(d.chests);
+        // R3-B EXT5: the shared ender-chest inventory (extras-authoritative)
+        if (d.ext5Applied && d.enderChest != null) {
+            world.chests.put(Hoppers.ENDER_CHEST_KEY, d.enderChest);
+        }
+        ItemBehavior.EXT5_APPLIED = d.ext5Applied;
+        // R3-D: command block storage is per world (session-transient)
+        CommandBlocks.resetAll();
         for (Map.Entry<Long, SaveManager.FurnaceSave> e : d.furnaces.entrySet()) {
             World.FurnaceState f = world.furnaceAt(unpackX(e.getKey()), unpackY(e.getKey()), unpackZ(e.getKey()));
             f.input = orEmpty(e.getValue().input);
@@ -983,6 +1305,7 @@ public final class Game {
         if (client != null) client.close();
         if (sound != null) sound.shutdown();
         if (cloudRenderer != null) cloudRenderer.dispose();
+        McAssets.disposeAll();   // world thumbnails + linear menu tiles
         MemoryUtil.memFree(sizeX.buf);
         MemoryUtil.memFree(sizeY.buf);
         MemoryUtil.memFree(mouseX);
@@ -1010,6 +1333,7 @@ public final class Game {
         final ItemStack[] armorCopy = java.util.Arrays.copyOf(armor, armor.length);
         final String wname = worldName;
         final String wdiff = difficulty.label;
+        final String wtype = world.worldType();
         final int lvl = vitals.level, xpv = vitals.xp, xpn = vitals.xpToNext;
         return new SaveManager.PlayerStateLike() {
             public double x() { return player.x; }
@@ -1033,6 +1357,7 @@ public final class Game {
             public int xpToNext() { return xpn; }
             public String worldName() { return wname; }
             public String difficulty() { return wdiff; }
+            public String worldType() { return wtype; }
             public java.util.Map<Long, SaveManager.FurnaceSave> furnaces() { return ff; }
         };
     }
@@ -1047,6 +1372,45 @@ public final class Game {
             if (announce) toast("Save failed: " + e.getMessage());
             System.err.println("Save failed: " + e);
         }
+    }
+
+    /**
+     * F2 in-game screenshot: captures the whole framebuffer and writes it
+     * to screenshots/&lt;timestamp&gt;.png next to the game (created on first
+     * use), like the vanilla screenshot folder. A toast confirms the save.
+     */
+    private void saveScreenshot() {
+        sizeX.rewind(); sizeY.rewind();
+        GLFW.glfwGetFramebufferSize(window, sizeX.buf, sizeY.buf);
+        int w = sizeX.get(), h = sizeY.get();
+        if (w <= 0 || h <= 0) return;
+        java.nio.ByteBuffer px = MemoryUtil.memAlloc(w * h * 4);
+        GL11.glPixelStorei(GL11.GL_PACK_ALIGNMENT, 1);
+        GL11.glReadPixels(0, 0, w, h, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, px);
+        // GL rows are bottom-up; PNG wants top-down
+        java.nio.ByteBuffer flipped = MemoryUtil.memAlloc(w * h * 4);
+        int rowLen = w * 4;
+        for (int row = 0; row < h; row++) {
+            int src = (h - 1 - row) * rowLen, dst = row * rowLen;
+            for (int i = 0; i < rowLen; i++) flipped.put(dst + i, px.get(src + i));
+        }
+        MemoryUtil.memFree(px);
+        String name;
+        try {
+            java.nio.file.Path dir = java.nio.file.Path.of("screenshots");
+            java.nio.file.Files.createDirectories(dir);
+            name = java.time.LocalDateTime.now()
+                    .format(java.time.format.DateTimeFormatter
+                            .ofPattern("yyyy-MM-dd_HH.mm.ss")) + ".png";
+            boolean ok = STBImageWrite.stbi_write_png(
+                    dir.resolve(name).toString(), w, h, 4, flipped, rowLen);
+            toast(ok ? "Saved screenshot as " + name : "Screenshot failed");
+        } catch (Exception e) {
+            toast("Screenshot failed: " + e.getMessage());
+        } finally {
+            MemoryUtil.memFree(flipped);
+        }
+        sound.playSelf(SoundManager.Channel.UI, "click", 0.6f);
     }
 
     private void loadWorld(boolean announce) {
@@ -1095,9 +1459,25 @@ public final class Game {
 
     /** Starts a fresh world with name + difficulty (new Create screen). */
     public void startNewWorld(long seed, GameMode mode, String name, Difficulty diff) {
+        startNewWorld(seed, mode, name, diff, WorldGen.TYPE_DEFAULT);
+    }
+
+    /** Starts a fresh world with an explicit world type ("default"/"flat"). */
+    public void startNewWorld(long seed, GameMode mode, String name, Difficulty diff,
+                              String worldType) {
         VanillaData.resetForNewWorld();   // advancement/toast state is per world
+        CommandBlocks.resetAll();         // R3-D: stored commands are per world
+        ItemBehavior.EXT5_APPLIED = false;
         if (worldRenderer != null) worldRenderer.deleteAll();
+        // every world gets its own folder from creation on, so the Worlds
+        // list shows it forever (previously all worlds shared one slot)
+        SaveManager.beginNewWorld(name == null || name.isBlank() ? "World" : name);
+        world.setWorldType(worldType == null || worldType.isBlank()
+                ? WorldGen.TYPE_DEFAULT : worldType);
         world.reset(seed, null);
+        // Flat worlds appear instantly: pre-generate the spawn area's block
+        // data synchronously (guarded internally - default worlds stream).
+        world.pregenerateAround(0, 0, 8);
         world.networked = false;
         world.chests.clear();
         world.furnaces.clear();
@@ -1124,6 +1504,11 @@ public final class Game {
         worldActive = true;
         this.mode = Mode.PLAY;
         setMouseCaptured(true);
+        // the world must appear in the Worlds list immediately, even before
+        // the first autosave (the regular save rewrites all keys with live
+        // values later)
+        SaveManager.writeCreateMeta(worldName, seed,
+                world.worldType(), gameMode == GameMode.CREATIVE, difficulty.label);
         addChat(null, "New world" + (worldName.isEmpty() ? "" : " '" + worldName + "'")
                 + " - seed " + seed + " (" + mode.label + ", " + difficulty.label + ")");
     }
@@ -1180,6 +1565,10 @@ public final class Game {
             if (GLFW.glfwRawMouseMotionSupported()) {
                 GLFW.glfwSetInputMode(window, GLFW.GLFW_RAW_MOUSE_MOTION, GLFW.GLFW_TRUE);
             }
+            // re-capturing look: re-centre the cursor at the window center
+            // and drop any offset accumulated while the cursor was free, so
+            // the camera never snaps on the frame play resumes
+            input.rebaseLookAndRecentre(window);
         } else {
             GLFW.glfwSetInputMode(window, GLFW.GLFW_CURSOR, GLFW.GLFW_CURSOR_NORMAL);
         }
@@ -1197,11 +1586,36 @@ public final class Game {
         return new double[] {mouseX.get(0), mouseY.get(0)};
     }
 
-    /** Mouse position in GUI units (screen pixels / integer GUI scale). */
+    // Cached per-frame window vs framebuffer sizes. GLFW reports the cursor
+    // in WINDOW ("screen") coordinates, but the UI is laid out in FRAMEBUFFER
+    // pixels / GUI scale. On Windows with display scaling != 100% (125%,
+    // 150%...) the framebuffer is larger than the window, and every hit rect
+    // was then tested at the wrong spot: buttons "lost their function" and
+    // clicks landed on neighbouring buttons. Refreshed at the top of
+    // frameInput() so all click dispatch sees one consistent snapshot.
+    private int curFbW = Config.WIN_W, curFbH = Config.WIN_H;
+    private int curWinW = Config.WIN_W, curWinH = Config.WIN_H;
+
+    /** Refreshes the window/framebuffer size snapshot (once per frame). */
+    private void refreshMouseSpaces() {
+        sizeX.rewind(); sizeY.rewind();
+        GLFW.glfwGetFramebufferSize(window, sizeX.buf, sizeY.buf);
+        int fw = sizeX.get(), fh = sizeY.get();
+        if (fw > 0 && fh > 0) { curFbW = fw; curFbH = fh; }
+        sizeX.rewind(); sizeY.rewind();
+        GLFW.glfwGetWindowSize(window, sizeX.buf, sizeY.buf);
+        int ww = sizeX.get(), wh = sizeY.get();
+        if (ww > 0 && wh > 0) { curWinW = ww; curWinH = wh; }
+    }
+
+    /** Mouse position in GUI units (framebuffer pixels / integer GUI scale). */
     private double[] mouseGui() {
         double[] m = mousePos();
+        // window coords -> framebuffer coords (identity at 100% scaling)
+        double fx = (curWinW > 0 && curFbW > 0) ? curFbW / (double) curWinW : 1.0;
+        double fy = (curWinH > 0 && curFbH > 0) ? curFbH / (double) curWinH : 1.0;
         int s = Math.max(1, ui != null ? ui.scale() : 1);
-        return new double[] {m[0] / s, m[1] / s};
+        return new double[] {m[0] * fx / s, m[1] * fy / s};
     }
 
     /** Toggles between windowed and fullscreen (F11 / Options). */
@@ -1241,6 +1655,7 @@ public final class Game {
         if (input.consumePressed(GLFW.GLFW_KEY_F11)) {
             toggleFullscreen();
         }
+        refreshMouseSpaces();
         double[] ws = windowSize();
         input.setCenter(ws[0] / 2.0, ws[1] / 2.0);
 
@@ -1253,9 +1668,11 @@ public final class Game {
             case DEAD -> frameInputDead();
             case TITLE -> frameInputMenu();
             case CREATE -> frameInputCreate();
+            case WORLDS -> frameInputWorlds();
             case MULTIPLAYER -> frameInputMultiplayer();
             case OPTIONS -> frameInputOptions();
             case KEYS -> frameInputKeys();
+            case ADVANCEMENTS, STATISTICS -> frameInputListScreens();
         }
 
         if (mode != Mode.PLAY) {
@@ -1267,6 +1684,18 @@ public final class Game {
     }
 
     private void frameInputPlay() {
+        // ---- R3-D command block editor: swallow ALL input while open --------
+        if (CommandBlocks.isEditing()) {
+            CommandBlocks.handleEditorInput(input);
+            input.clearTransient();
+            return;
+        }
+        // ---- R3-B book GUI: swallow ALL input while a book is open ----------
+        if (openBookStack != null) {
+            handleBookInput();
+            input.clearTransient();
+            return;
+        }
         Options opts = Options.get();
         if (input.consumePressed(GLFW.GLFW_KEY_ESCAPE)) {
             gotoMode(Mode.PAUSE);
@@ -1291,6 +1720,10 @@ public final class Game {
         }
         if (input.consumePressed(opts.key(Options.K_DEBUG))) showDebug = !showDebug;
         if (input.consumePressed(opts.key(Options.K_CAMERA))) cycleCamera();
+        // ---- alpha 0.2.6: F2 saves a screenshot; the minimap key is gone
+        //      (the minimap was removed from the HUD this version) ---------
+        if (input.consumePressed(GLFW.GLFW_KEY_F2)) saveScreenshot();
+        if (input.consumePressed(GLFW.GLFW_KEY_B)) HudOverlay.addWaypointHere(this);
         if (input.consumePressed(GLFW.GLFW_KEY_F10)) saveWorld(true);
         if (input.consumePressed(GLFW.GLFW_KEY_F9)) loadWorld(true);
 
@@ -1374,6 +1807,9 @@ public final class Game {
         rightHeld = input.mouseRight;
         if (input.consumeMouseLeftPress()) {
             mineForced = false;
+            if (ridingCart != null || ridingMob != null || ridingBoat != null) {
+                return;   // riding: attacks are suppressed (cart/mount/boat)
+            }
             anim.triggerSwing();              // classic arm swing on every hit
             if (!attackOrBreak()) {
                 if (gameMode.instantBreak) {
@@ -1386,7 +1822,20 @@ public final class Game {
             actionCooldown = Config.BLOCK_BREAK_REPEAT;
         }
         if (input.consumeMouseRightPress()) {
+            if (ridingCart != null || ridingMob != null || ridingBoat != null) {
+                return;   // riding: placement is suppressed (cart/mount/boat)
+            }
             ItemStack held = inv.held();
+            // ---- R3-B use-item dispatcher (BEFORE the food/eat branch so raw
+            // food over a campfire cooks instead of eating; before place-block
+            // so tridents/crossbows/books/dyes never try to place) -----------
+            if (!held.isEmpty() && !targetInteractable()
+                    && ItemBehavior.handles(held.id,
+                            target != null ? target.block : Block.AIR)
+                    && applyUseItemBehavior(held)) {
+                actionCooldown = Config.BLOCK_BREAK_REPEAT;
+                return;
+            }
             if (!held.isEmpty() && Items.isArmor(held.id)) {
                 // right-click equips the piece (swaps with the worn one)
                 int slot = Items.armorSlot(held.id);
@@ -1404,6 +1853,11 @@ public final class Game {
                 } else {
                     toast("Not hungry");
                 }
+            } else if (!held.isEmpty() && Items.isPotion(held.id)
+                    && !targetInteractable()) {
+                // 26.2: drinking a potion applies its effect instantly
+                // (world interactions like chests still take priority)
+                drinkPotion();
             } else if (!held.isEmpty() && Items.spawnEggType(held.id) >= 0) {
                 useSpawnEgg(held);
             } else {
@@ -1466,7 +1920,7 @@ public final class Game {
      *  Armor pieces are equipped onto the character instead (visible armor layer). */
     public void setHeldItem(String name) {
         String q = name.trim().replace('_', ' ').toUpperCase();
-        byte id = com.mineclone.inventory.Items.findByName(q);
+        int id = com.mineclone.inventory.Items.findByName(q);
         if (id == 0) {
             // ids >= 128 wrap negative as signed bytes, so only 0 means
             // unknown here; findBlock's -1 is its own "not found" marker.
@@ -1502,6 +1956,13 @@ public final class Game {
     private double lastSpacePress = -1;
 
     private void frameInputPause() {
+        // R3-D waypoint list: B toggles it, its input handler eats the rest
+        if (input.consumePressed(GLFW.GLFW_KEY_B)) HudOverlay.toggleWaypointList();
+        if (HudOverlay.waypointListOpen()
+                && HudOverlay.waypointListInput(input, mouseGui(), lastGuiW, lastGuiH)) {
+            input.clearTransient();
+            return;
+        }
         if (input.consumePressed(GLFW.GLFW_KEY_ESCAPE)) {
             gotoMode(Mode.PLAY);
             setMouseCaptured(true);
@@ -1513,9 +1974,35 @@ public final class Game {
             int id = menuClick();
             if (id == 1) { gotoMode(Mode.PLAY); setMouseCaptured(true); }
             else if (id == 2) { optionsReturn = "pause"; optionsPage = 0; gotoMode(Mode.OPTIONS); }
-            else if (id == 3) { saveWorld(true); }
+            else if (id == 3) { openLan(); }         // Open to LAN (single player)
             else if (id == 4) { quitToTitle(); }
+            else if (id == 5) {                      // Advancements screen
+                listScreenScroll = 0;
+                gotoMode(Mode.ADVANCEMENTS);
+            }
+            else if (id == 6) { gotoMode(Mode.STATISTICS); }   // Statistics screen
+            else if (id == 7) { toast("Thanks for playing AtlasCraft!"); }
+            else if (id == 8) { toast("Report bugs at github.com/AtlasCraft"); }
             if (id > 0) uiClick();
+        }
+        input.clearTransient();
+    }
+
+    /** alpha 0.2.6: Advancements / Statistics screens (ESC / Done back). */
+    private void frameInputListScreens() {
+        if (input.consumePressed(GLFW.GLFW_KEY_ESCAPE) || input.consumePressed(GLFW.GLFW_KEY_E)) {
+            gotoMode(Mode.PAUSE);
+            input.clearTransient();
+            return;
+        }
+        int wheel = input.consumeScroll();
+        if (wheel != 0) {
+            listScreenScroll = Math.max(0, listScreenScroll + wheel);
+            uiClick();
+        }
+        if (input.consumeMouseLeftPress()) {
+            int id = menuClick();
+            if (id == 1) { gotoMode(Mode.PAUSE); uiClick(); }   // Done
         }
         input.clearTransient();
     }
@@ -1523,6 +2010,124 @@ public final class Game {
     /** Small UI click sound for button presses. */
     private void uiClick() {
         if (sound != null) sound.playGlobal(SoundManager.Channel.UI, "click", 0.55f);
+    }
+
+    // ---- R3-B book GUI (minimum viable: edit pages, sign, read) ---------------
+
+    private void handleBookInput() {
+        if (input.consumePressed(GLFW.GLFW_KEY_ESCAPE)
+                || input.consumeMouseLeftPress()
+                || input.consumeMouseRightPress()) {
+            closeBook();
+            return;
+        }
+        if (bookReadOnly) return;               // written book: any click closes
+        if (input.consumePressed(GLFW.GLFW_KEY_ENTER)
+                || input.consumePressed(GLFW.GLFW_KEY_KP_ENTER)) {
+            ItemBehavior.setPage(openBookStack, bookPage, bookEdit.toString());
+            toast("Page " + (bookPage + 1) + " saved");
+            return;
+        }
+        if (input.consumePressed(GLFW.GLFW_KEY_N)) {
+            // sign: current pages freeze into a Written Book (title + author)
+            ItemBehavior.setPage(openBookStack, bookPage, bookEdit.toString());
+            ItemStack signed = ItemBehavior.signBook(openBookStack,
+                    "Book", playerName);
+            inv.set(inv.selected, signed);
+            openBookStack = signed;
+            bookReadOnly = true;
+            toast("Book signed");
+            return;
+        }
+        boolean left = input.consumePressed(GLFW.GLFW_KEY_LEFT)
+                || input.consumePressed(GLFW.GLFW_KEY_PAGE_UP);
+        boolean right = input.consumePressed(GLFW.GLFW_KEY_RIGHT)
+                || input.consumePressed(GLFW.GLFW_KEY_PAGE_DOWN);
+        if (left || right) {
+            ItemBehavior.setPage(openBookStack, bookPage, bookEdit.toString());
+            bookPage = Math.floorMod(bookPage + (right ? 1 : -1),
+                    ItemStack.BOOK_MAX_PAGES);
+            bookEdit.setLength(0);
+            String[] pages = ItemBehavior.pagesOf(openBookStack);
+            if (bookPage < pages.length && pages[bookPage] != null) {
+                bookEdit.append(pages[bookPage]);
+            }
+            return;
+        }
+        if (input.consumePressed(GLFW.GLFW_KEY_BACKSPACE) && bookEdit.length() > 0) {
+            bookEdit.setLength(bookEdit.length() - 1);
+        }
+        String chars = input.drainChars();
+        for (int i = 0; i < chars.length(); i++) {
+            char c = chars.charAt(i);
+            if (c >= 32 && c < 127
+                    && bookEdit.length() < ItemStack.BOOK_MAX_PAGE_CHARS) {
+                bookEdit.append(c);
+            }
+        }
+    }
+
+    /** Saves the edited page (writable books) and closes the GUI. */
+    private void closeBook() {
+        if (openBookStack != null && !bookReadOnly) {
+            ItemBehavior.setPage(openBookStack, bookPage, bookEdit.toString());
+        }
+        openBookStack = null;
+    }
+
+    /** Page text of the open book (empty string outside the page array). */
+    private String bookPageText() {
+        if (openBookStack == null) return "";
+        if (bookReadOnly) {
+            String[] pages = ItemBehavior.pagesOf(openBookStack);
+            return bookPage < pages.length && pages[bookPage] != null
+                    ? pages[bookPage] : "";
+        }
+        return bookEdit.toString();
+    }
+
+    /** Paper-colored overlay GUI: page text + hints + page counter. */
+    private void drawBookScreen(int w, int h) {
+        float pw = 220, ph = 150;
+        float x = (w - pw) / 2f, y = (h - ph) / 2f;
+        ui.quad(0, 0, w, h, 0, 0, 0, 0.45f);
+        ui.flush();
+        ui.quad(x - 2, y - 2, pw + 4, ph + 4, 0.02f, 0.02f, 0.03f, 0.95f);
+        ui.quad(x, y, pw, ph, 0.87f, 0.78f, 0.58f, 1);      // paper
+        ui.flush();
+        String title = bookReadOnly
+                ? (openBookStack != null && openBookStack.title != null
+                        ? openBookStack.title : "Written Book")
+                : "Book and Quill";
+        ui.textCenteredShadowed(y + 7, title, 0.9f, 0.25f, 0.18f, 0.1f, 1);
+        // hard-wrapped page body (30 chars/line, 8 lines visible)
+        String text = bookPageText();
+        ui.flush();
+        float ty = y + 24;
+        int col = 0;
+        StringBuilder line = new StringBuilder();
+        for (int i = 0; i <= text.length() && ty < y + ph - 34; i++) {
+            char c = i < text.length() ? text.charAt(i) : '\n';
+            if (c == '\n' || col >= 30) {
+                ui.text(x + 12, ty, line.toString(), 0.9f, 0.15f, 0.12f, 0.08f, 1);
+                ty += 10;
+                line.setLength(0);
+                col = 0;
+                if (c == '\n') continue;
+            }
+            line.append(c);
+            col++;
+        }
+        if (line.length() > 0 && ty < y + ph - 34) {
+            ui.text(x + 12, ty, line.toString(), 0.9f, 0.15f, 0.12f, 0.08f, 1);
+        }
+        ui.text(x + 12, y + ph - 30, "Page " + (bookPage + 1), 0.85f,
+                0.3f, 0.24f, 0.15f, 1);
+        String hint = bookReadOnly
+                ? "click / ESC closes"
+                : "ENTER save - </> page - N sign - ESC done";
+        ui.text(x + 12, y + ph - 18, hint, 0.75f, 0.35f, 0.28f, 0.18f, 1);
+        ui.flush();
     }
 
     // ---- Menu screens input ----------------------------------------------------
@@ -1539,6 +2144,12 @@ public final class Game {
         mode = m;
         menuHits.clear();
         menuLockUntilNanos = System.nanoTime() + 250_000_000L;
+        // Every screen transition re-baselines look input: while a UI was
+        // open the free cursor moved over the panels, and applying that
+        // stale offset on the first captured frame would snap the camera.
+        input.rebaseLook();
+        if (m == Mode.WORLDS) refreshWorldList();   // always show fresh saves
+        if (m == Mode.CREATE) createTab = 0;        // Create opens on the Game tab
     }
 
     /** Shared menu click resolution against the rects registered last frame. */
@@ -1558,13 +2169,47 @@ public final class Game {
         }
         if (input.consumeMouseLeftPress()) {
             int id = menuClick();
-            if (id == 1) gotoMode(Mode.CREATE);          // Singleplayer
+            if (id == 1) gotoMode(Mode.WORLDS);          // Singleplayer -> world list
             else if (id == 2) gotoMode(Mode.MULTIPLAYER); // Multiplayer
             else if (id == 3) { optionsReturn = "title"; optionsPage = 0; gotoMode(Mode.OPTIONS); }
             else if (id == 4) GLFW.glfwSetWindowShouldClose(window, true); // Quit
+            else if (id == 6) { optionsReturn = "title"; optionsPage = 0; gotoMode(Mode.OPTIONS); } // accessibility
+            else if (id == 7) toast("Language: English (US)");  // globe: vanilla no-op toast
             if (id > 0) uiClick();
         }
         input.clearTransient();
+    }
+
+    /** Reloads the world list from disk (called when the screen opens). */
+    private void refreshWorldList() {
+        worldList = SaveManager.listWorlds();
+        selectedWorld = worldList.isEmpty() ? -1
+                : Math.min(Math.max(0, selectedWorld), worldList.size() - 1);
+        deleteArmed = false;
+        worldsScroll = 0;
+        worldRowRects.clear();
+        applyWorldsFilter();
+    }
+
+    /** Readable display name of a world (the meta name or its folder). */
+    private static String worldDisplayName(SaveManager.WorldInfo info) {
+        return info.name == null || info.name.isBlank()
+                ? (info.legacy ? "Legacy world" : info.dir.getFileName().toString())
+                : info.name;
+    }
+
+    /** Rebuilds the search-filtered view of the world list. */
+    private void applyWorldsFilter() {
+        String q = worldsSearch.toString().trim().toLowerCase(java.util.Locale.ROOT);
+        worldView.clear();
+        for (SaveManager.WorldInfo info : worldList) {
+            if (q.isEmpty()
+                    || worldDisplayName(info).toLowerCase(java.util.Locale.ROOT).contains(q)) {
+                worldView.add(info);
+            }
+        }
+        int maxScroll = Math.max(0, worldView.size() - worldsVisibleRows);
+        if (worldsScroll > maxScroll) worldsScroll = maxScroll;
     }
 
     private void frameInputCreate() {
@@ -1587,7 +2232,10 @@ public final class Game {
                     + " seed=" + (worldActive ? world.seed() : -1));
             return;
         }
-        if (input.consumePressed(GLFW.GLFW_KEY_ESCAPE)) { gotoMode(Mode.TITLE); return; }
+        if (input.consumePressed(GLFW.GLFW_KEY_ESCAPE)) {
+            gotoMode("worlds".equals(createReturn) ? Mode.WORLDS : Mode.TITLE);
+            return;
+        }
         // two text fields: world name (required) + seed (optional)
         String chars = input.drainChars();
         StringBuilder focused = createFocus == 0 ? nameInput : seedInput;
@@ -1610,12 +2258,24 @@ public final class Game {
             else if (createSeedRect != null && inRect(createSeedRect, m)) { createFocus = 1; uiClick(); }
             int id = menuClick();
             if (id == 1) startFromSeedField();          // Create New World
-            else if (id == 2) continueWorld();           // Load Last Save
-            else if (id == 3) gotoMode(Mode.TITLE);         // Back
-            else if (id == 4) createMode = GameMode.SURVIVAL;  // mode toggle
-            else if (id == 5) createMode = GameMode.CREATIVE;
-            else if (id >= 6 && id <= 9) {                // the 4 difficulty buttons
-                createDifficulty = Difficulty.values()[id - 6];
+            else if (id == 2) continueWorld();           // Load Last Save (More tab)
+            else if (id == 3) gotoMode("worlds".equals(createReturn) ? Mode.WORLDS : Mode.TITLE);  // Cancel
+            else if (id == 4 || id == 5) {               // Game Mode: cycle
+                createMode = createMode == GameMode.SURVIVAL
+                        ? GameMode.CREATIVE : GameMode.SURVIVAL;
+            } else if (id == 6) {                        // Difficulty: cycle
+                Difficulty[] ds = Difficulty.values();
+                createDifficulty = ds[(createDifficulty.ordinal() + 1) % ds.length];
+            } else if (id == 10 || id == 11) {           // World Type: cycle
+                createWorldType = WorldGen.TYPE_FLAT.equals(createWorldType)
+                        ? WorldGen.TYPE_DEFAULT : WorldGen.TYPE_FLAT;
+            } else if (id == 12) gotoMode(Mode.WORLDS);  // Saved Worlds (More tab)
+            else if (id == 13) {                          // Allow Commands toggle
+                Options.get().setAllowCheats(!Options.get().allowCheats());
+            }
+            else if (id >= 20 && id <= 22) {              // the Game/World/More tabs
+                createTab = id - 20;
+                createFocus = createTab == 1 ? 1 : 0;
             }
             if (id > 0) uiClick();
         }
@@ -1644,10 +2304,148 @@ public final class Game {
                 seed = s.hashCode(); // text seeds work too
             }
         }
-        startNewWorld(seed, createMode, name, createDifficulty);
+        startNewWorld(seed, createMode, name, createDifficulty, createWorldType);
         nameInput.setLength(0);
         seedInput.setLength(0);
         createFocus = 0;
+    }
+
+    private void frameInputWorlds() {
+        if (input.consumePressed(GLFW.GLFW_KEY_ESCAPE)) { gotoMode(Mode.TITLE); return; }
+        if (input.consumePressed(GLFW.GLFW_KEY_ENTER) || input.consumePressed(GLFW.GLFW_KEY_KP_ENTER)) {
+            playSelectedWorld();
+            return;
+        }
+        // search box is focused by default: typed characters filter the list
+        String chars = input.drainChars();
+        boolean searchChanged = false;
+        if (!chars.isEmpty()) {
+            worldsSearch.append(chars);
+            searchChanged = true;
+        }
+        if (input.consumePressed(GLFW.GLFW_KEY_BACKSPACE)
+                || (input.down[GLFW.GLFW_KEY_BACKSPACE] && simSeconds - lastBackspace > 0.045)) {
+            if (worldsSearch.length() > 0) worldsSearch.setLength(worldsSearch.length() - 1);
+            lastBackspace = simSeconds;
+            searchChanged = true;
+        }
+        if (searchChanged) applyWorldsFilter();
+        if (input.consumeMouseLeftPress()) {
+            int id = menuClick();
+            if (id == 1) {                                  // Play Selected World
+                playSelectedWorld();
+            } else if (id == 2) {                            // Create New World
+                createReturn = "worlds";
+                gotoMode(Mode.CREATE);
+            } else if (id == 3) {                            // Delete
+                deleteSelectedWorld();
+            } else if (id == 4) {
+                gotoMode(Mode.TITLE);                        // Back
+            } else if (id == 5) {
+                refreshWorldList();                          // Refresh (kept for compat)
+            } else if (id == 6) {                            // Re-Create (vanilla)
+                reCreateSelectedWorld();
+            } else if (id >= 100) {                          // a world row
+                int idx = id - 100;
+                if (idx >= 0 && idx < worldList.size()) {
+                    if (selectedWorld == idx) {
+                        playSelectedWorld();                 // second click = play
+                    } else {
+                        selectedWorld = idx;
+                        deleteArmed = false;
+                        uiClick();
+                    }
+                }
+            }
+            if (id > 0) uiClick();
+        }
+        int scroll = input.consumeScroll();
+        if (scroll != 0) {
+            worldsScroll = Math.max(0, Math.min(Math.max(0, worldView.size() - visibleWorldRows()),
+                    worldsScroll - scroll));
+        }
+        if (input.consumePressed(GLFW.GLFW_KEY_UP) && selectedWorld > 0) {
+            selectedWorld--;
+            deleteArmed = false;
+        }
+        if (input.consumePressed(GLFW.GLFW_KEY_DOWN)
+                && selectedWorld < worldList.size() - 1) {
+            selectedWorld++;
+            deleteArmed = false;
+        }
+        input.clearTransient();
+    }
+
+    private int visibleWorldRows() {
+        return worldsVisibleRows;   // rows shown before scrolling kicks in
+    }
+
+    /**
+     * Vanilla "Re-Create": opens the Create screen pre-filled with the
+     * selected world's name/seed/type/gamemode/difficulty (a fresh copy of
+     * the same settings, like the original screen).
+     */
+    private void reCreateSelectedWorld() {
+        if (selectedWorld < 0 || selectedWorld >= worldList.size()) {
+            toast("Select a world first");
+            return;
+        }
+        SaveManager.WorldInfo info = worldList.get(selectedWorld);
+        createReturn = "worlds";
+        nameInput.setLength(0);
+        nameInput.append(worldDisplayName(info));
+        seedInput.setLength(0);
+        if (info.seed != 0) seedInput.append(info.seed);
+        createWorldType = WorldGen.TYPE_FLAT.equals(info.worldType)
+                ? WorldGen.TYPE_FLAT : WorldGen.TYPE_DEFAULT;
+        createMode = info.creative ? GameMode.CREATIVE : GameMode.SURVIVAL;
+        for (Difficulty d : Difficulty.values()) {
+            if (d.label.equals(info.difficulty)) { createDifficulty = d; break; }
+        }
+        createFocus = 0;
+        createTab = 0;
+        gotoMode(Mode.CREATE);
+    }
+
+    /** Plays the world selected in the list (sets its save folder first). */
+    private void playSelectedWorld() {
+        if (selectedWorld < 0 || selectedWorld >= worldList.size()) {
+            toast("Select a world first");
+            return;
+        }
+        SaveManager.WorldInfo info = worldList.get(selectedWorld);
+        if (client != null || server != null) { toast("Not available in multiplayer"); return; }
+        // legacy world.dat lives in the saves root (classic slot): null = default
+        SaveManager.setActiveWorld(info.legacy ? null : info.dir);
+        if (!continueWorld()) {
+            SaveManager.setActiveWorld(null);   // don't leave a broken selection
+            refreshWorldList();
+        }
+    }
+
+    /** Deletes the selected world (two clicks to confirm). */
+    private void deleteSelectedWorld() {
+        if (selectedWorld < 0 || selectedWorld >= worldList.size()) {
+            toast("Select a world first");
+            return;
+        }
+        if (!deleteArmed) {
+            deleteArmed = true;
+            toast("Click Delete again to confirm");
+            return;
+        }
+        SaveManager.WorldInfo info = worldList.get(selectedWorld);
+        boolean ok;
+        if (info.legacy) {
+            try {
+                java.nio.file.Files.deleteIfExists(SaveManager.legacySavePath());
+                ok = true;
+            } catch (Exception e) { ok = false; }
+        } else {
+            ok = SaveManager.deleteWorld(info.dir);
+        }
+        toast(ok ? "World deleted" : "Could not delete world");
+        refreshWorldList();
     }
 
     private void frameInputMultiplayer() {
@@ -1690,6 +2488,11 @@ public final class Game {
     }
 
     private void frameInputOptions() {
+        // R3-D: the modal skin picker eats input before the Options handler
+        if (HudOverlay.skinPickerInput(input, mouseGui(), lastGuiW, lastGuiH)) {
+            input.clearTransient();
+            return;
+        }
         if (input.consumePressed(GLFW.GLFW_KEY_ESCAPE)) {
             Options.get().save();
             exitOptions();
@@ -1704,7 +2507,8 @@ public final class Game {
             int id = menuClick();
             boolean handled = true;
             Options o = Options.get();
-            if (optionsPage == 0) {
+            if (optionsPage == 2) {
+                // ---- video page (reached via "Video Settings...") ----
                 switch (id) {
                     case 1 -> o.nextGuiScale();
                     case 2 -> {
@@ -1725,20 +2529,39 @@ public final class Game {
                     }
                     case 8 -> o.setShowFps(!o.showFps());
                     case 10 -> o.setViewBobbing(!o.viewBobbing());
+                    case 11 -> {                              // Game Mode (in-game)
+                        setGameMode(gameMode == GameMode.SURVIVAL
+                                ? GameMode.CREATIVE : GameMode.SURVIVAL, true);
+                    }
+                    case 12 -> o.setAllowCheats(!o.allowCheats());
                     case 9 -> {
                         o.save();
                         exitOptions();
                     }
                     default -> handled = false;
                 }
-            } else {
+            } else if (optionsPage == 1) {
+                // ---- sound page ----
                 switch (id) {
                     case 1 -> o.setMuteAll(!o.muteAll());
-                    case 2 -> optionsPage = 0;                   // back to video page
+                    case 2 -> optionsPage = 2;                   // Video Options...
                     case 3 -> {
                         o.save();
                         exitOptions();
                     }
+                    default -> handled = false;
+                }
+            } else {
+                // ---- main page (vanilla reference layout) ----
+                switch (id) {
+                    case 9 -> {                                  // Done
+                        o.save();
+                        exitOptions();
+                    }
+                    case 20 -> optionsPage = 2;                  // Video Settings...
+                    case 21 -> optionsPage = 1;                  // Music & Sounds...
+                    case 22 -> { rebindingAction = null; gotoMode(Mode.KEYS); } // Controls...
+                    case 23 -> HudOverlay.openSkinPicker();      // Skin Customization...
                     default -> handled = false;
                 }
             }
@@ -1763,6 +2586,7 @@ public final class Game {
     private void exitOptions() {
         mode = optionsReturn.equals("pause") ? Mode.PAUSE : Mode.TITLE;
         optionsPage = 0;
+        input.rebaseLook();   // direct mode change: keep look input baselined
     }
 
     // ---- Key bindings screen (rebind by clicking then pressing a key) ---------
@@ -1789,6 +2613,7 @@ public final class Game {
             Options.get().save();
             optionsPage = 0;
             mode = optionsReturn.equals("pause") ? Mode.PAUSE : Mode.TITLE;
+            input.rebaseLook();   // direct mode change: keep look input baselined
             return;
         }
         if (input.consumeMouseLeftPress()) {
@@ -1802,6 +2627,7 @@ public final class Game {
                 Options.get().save();
                 optionsPage = 0;
                 mode = optionsReturn.equals("pause") ? Mode.PAUSE : Mode.TITLE;
+                input.rebaseLook();   // direct mode change: keep look input baselined
             }
             if (id > 0) uiClick();
         }
@@ -1849,8 +2675,7 @@ public final class Game {
             t = Math.max(0f, Math.min(1f, t));
             Options o = Options.get();
             switch (id) {
-                case SLIDER_RD -> o.setRenderDistance((int) Math.round(
-                        Options.RD_MIN + t * (Options.RD_MAX - Options.RD_MIN)));
+                case SLIDER_RD -> o.setRenderDistance(Options.rdFromSliderT(t));
                 case SLIDER_FOV -> o.setFovDeg(Options.FOV_MIN
                         + t * (Options.FOV_MAX - Options.FOV_MIN));
                 case SLIDER_SENS -> o.setMouseSens(Options.SENS_MIN
@@ -1888,6 +2713,22 @@ public final class Game {
         if (input.consumePressed(GLFW.GLFW_KEY_ESCAPE)) {
             gotoMode(Mode.PLAY);
             chatInput.setLength(0);
+            return;
+        }
+        // TAB completes the first suggestion (vanilla command completion)
+        if (input.consumePressed(GLFW.GLFW_KEY_TAB)) {
+            List<ChatSug> sug = chatSuggestions();
+            if (!sug.isEmpty()) {
+                ChatSug first = sug.get(0);
+                String text = chatInput.toString();
+                String[] parts = text.substring(1).split(" ", -1);
+                int lastSpace = text.lastIndexOf(' ');
+                String base = lastSpace >= 0 ? text.substring(0, lastSpace + 1) : " ";
+                chatInput.setLength(0);
+                chatInput.append("/").append(parts.length == 1
+                        ? first.completion : base + first.completion);
+            }
+            input.clearTransient();
             return;
         }
         if (input.consumePressed(GLFW.GLFW_KEY_ENTER) || input.consumePressed(GLFW.GLFW_KEY_KP_ENTER)) {
@@ -1954,6 +2795,20 @@ public final class Game {
 
     private void openInventory() {
         table3 = false;
+        // 26.2: creative mode gets the full-screen creative grid instead of
+        // the old palette panel; survival keeps the classic inventory.
+        if (gameMode == GameMode.CREATIVE) {
+            containerType = CONTAINER_CREATIVE;
+            creativeCat = 0;
+            creativePage = 0;
+            buildCreativeCategories();
+            gotoMode(Mode.INV);
+            setMouseCaptured(false);
+            updateCraftResult();
+            sound.playSelf(SoundManager.Channel.UI, "inv_open", 0.6f);
+            return;
+        }
+        containerType = CONTAINER_NONE;
         gotoMode(Mode.INV);
         setMouseCaptured(false);
         updateCraftResult();
@@ -1963,10 +2818,67 @@ public final class Game {
     /** Opens the crafting-table screen (3x3 grid). */
     private void openInventory3() {
         table3 = true;
+        containerType = CONTAINER_NONE;
         gotoMode(Mode.INV);
         setMouseCaptured(false);
         updateCraftResult();
         sound.playSelf(SoundManager.Channel.UI, "inv_open", 0.6f);
+    }
+
+    /** Opens the enchanting screen for the enchant table at (x, y, z). */
+    private void openEnchantAt(int x, int y, int z) {
+        containerType = CONTAINER_ENCHANT;
+        table3 = false;
+        // bookshelves raise the max level: 0-7 -> I, 8-14 -> II, 15+ -> III
+        enchantShelves = countBookshelves(x, y, z);
+        gotoMode(Mode.INV);
+        setMouseCaptured(false);
+        updateCraftResult();
+        sound.playSelf(SoundManager.Channel.UI, "inv_open", 0.6f);
+    }
+
+    /** Opens the brewing screen for the brewing stand at (x, y, z). */
+    private void openBrewingAt(int x, int y, int z) {
+        containerType = CONTAINER_BREWING;
+        table3 = false;
+        // fresh session state per open: unplaced items return to the
+        // inventory on close (closeInventory)
+        for (int i = 0; i < brewBottles.length; i++) brewBottles[i] = ItemStack.EMPTY;
+        brewIngredient = ItemStack.EMPTY;
+        brewFuel = ItemStack.EMPTY;
+        brewProgress = 0;
+        gotoMode(Mode.INV);
+        setMouseCaptured(false);
+        updateCraftResult();
+        sound.playSelf(SoundManager.Channel.UI, "inv_open", 0.6f);
+    }
+
+    /** Opens the villager trade screen for the mob under the crosshair. */
+    private void openTrade(Mob m) {
+        tradeMob = m;
+        containerType = CONTAINER_TRADE;
+        table3 = false;
+        gotoMode(Mode.INV);
+        setMouseCaptured(false);
+        updateCraftResult();
+        sound.playSelf(SoundManager.Channel.UI, "inv_open", 0.6f);
+    }
+
+    /** Bookshelves within radius 5 of the enchant table (max enchant level). */
+    private int countBookshelves(int cx, int cy, int cz) {
+        int n = 0;
+        for (int dx = -5; dx <= 5; dx++) {
+            for (int dy = -2; dy <= 2; dy++) {
+                for (int dz = -5; dz <= 5; dz++) {
+                    if (dx == 0 && dy == 0 && dz == 0) continue;
+                    int b = world.getBlock(cx + dx, cy + dy, cz + dz);
+                    Block def = Block.by(b);
+                    // count blocks NAMED bookshelf (vanilla rule, name based)
+                    if (def != null && def.name.equalsIgnoreCase("bookshelf")) n++;
+                }
+            }
+        }
+        return n;
     }
 
 
@@ -1975,11 +2887,26 @@ public final class Game {
             closeInventory();
             return;
         }
+        double[] m = mouseGui();
+        // recipe book wheel scrolling while it is open on craft/furnace
+        if (recipeBookOpen) {
+            int wheel = input.consumeScroll();
+            if (wheel != 0) {
+                recipeBookScroll = Math.max(0, recipeBookScroll + wheel);
+                return;
+            }
+        }
         boolean leftClick = input.consumeMouseLeftPress();
         boolean rightClick = input.consumeMouseRightPress();
         if (!leftClick && !rightClick) return;
-        double[] m = mouseGui();
-        // palette page buttons first
+
+        // 26.2 screens: creative grid, enchanting, brewing, trading
+        if (containerType == CONTAINER_CREATIVE) { frameInputCreative(m, leftClick, rightClick); return; }
+        if (containerType == CONTAINER_ENCHANT) { frameInputEnchant(m, leftClick); return; }
+        if (containerType == CONTAINER_BREWING) { frameInputBrewing(m, leftClick, rightClick); return; }
+        if (containerType == CONTAINER_TRADE) { frameInputTrade(m, leftClick); return; }
+
+        // palette page buttons first (legacy creative palette panel)
         if (leftClick && palettePrevRect != null
                 && m[0] >= palettePrevRect[0] && m[0] < palettePrevRect[0] + palettePrevRect[2]
                 && m[1] >= palettePrevRect[1] && m[1] < palettePrevRect[1] + palettePrevRect[3]
@@ -1997,6 +2924,29 @@ public final class Game {
                 uiClick();
             }
             return;
+        }
+        // ---- recipe book (crafting table + furnace) ----
+        if (bookButtonRect != null && leftClick && inRect(bookButtonRect, m)) {
+            toggleRecipeBook();
+            uiClick();
+            return;
+        }
+        if (recipeBookOpen) {
+            if (bookUpRect != null && leftClick && inRect(bookUpRect, m)) {
+                if (recipeBookScroll > 0) { recipeBookScroll--; uiClick(); }
+                return;
+            }
+            if (bookDownRect != null && leftClick && inRect(bookDownRect, m)) {
+                recipeBookScroll++;
+                uiClick();
+                return;
+            }
+            for (float[] r : bookRowRects) {
+                if (inRect(r, m)) {
+                    clickRecipeRow((int) r[4]);   // r = {x, y, w, h, recipeIndex}
+                    return;
+                }
+            }
         }
         for (SlotHit s : slotHits) {
             if (!s.contains(m[0], m[1])) continue;
@@ -2018,7 +2968,7 @@ public final class Game {
      * to the inventory first, so items can never be lost or duplicated.
      */
     private void clickCreativePalette(int paletteIndex, boolean leftClick) {
-        byte id = paletteItem(paletteIndex);
+        int id = paletteItem(paletteIndex);
         if (id == Block.AIR) return;
         if (!heldStack.isEmpty()) {
             int left = inv.add(heldStack.id, heldStack.count);
@@ -2032,23 +2982,31 @@ public final class Game {
     }
 
     /** The block/item id at a palette slot index (page-aware). */
-    private byte paletteItem(int index) {
-        List<Byte> all = creativePaletteIds();
+    private int paletteItem(int index) {
+        List<Integer> all = creativePaletteIds();
         int i = palettePage * PALETTE_PAGE + index;
         return i >= 0 && i < all.size() ? all.get(i) : Block.AIR;
     }
 
     private static final int PALETTE_PAGE = 18;
 
-    /** All blocks obtainable in creative (every placeable block + food). */
-    private static List<Byte> creativePaletteIds() {
-        List<Byte> out = new ArrayList<>();
-        for (int id = 1; id < Block.COUNT; id++) {
-            if (Block.by((byte) id) == null) continue;
-            if (Block.by((byte) id).placeable || Block.isFood((byte) id)) out.add((byte) id);
+    /**
+     * All blocks obtainable in creative: every registered placeable block
+     * (W1: up to Block.HIGHEST, so the extended 256..275 wave is included)
+     * plus food, then every registered item (registry-driven Items.all(),
+     * legacy reclaimed slots + the W1 300+ wave).
+     */
+    private static List<Integer> creativePaletteIds() {
+        List<Integer> out = new ArrayList<>();
+        for (int id = 1; id <= Block.HIGHEST; id++) {
+            if (!Block.registered(id)) continue;
+            if (Block.by(id).placeable || Block.isFood(id)) out.add(id);
         }
         out.add(Block.DOOR_LOWER_N);   // the placeable door item
         out.addAll(Items.all());       // tools, bow, arrows, stick, armor
+        // 26.2: the brewing/cart/bucket/egg ids sit BELOW ITEM_BASE (reclaimed
+        // from the never-stackable fluid-level and upper-door ids); Items.all()
+        // already carries them (registry-driven), so no extra byte sweep.
         return out;
     }
 
@@ -2060,6 +3018,10 @@ public final class Game {
             case 6 -> armor[index];
             case 7 -> openChest != null ? openChest[index] : ItemStack.EMPTY;
             case 8 -> openFurnace != null ? furnaceSlot(index) : ItemStack.EMPTY;
+            case SLOT_ENCHANT_ITEM -> enchantItem;
+            case SLOT_BREW_BOTTLE -> brewBottles[index];
+            case SLOT_BREW_INGREDIENT -> brewIngredient;
+            case SLOT_BREW_FUEL -> brewFuel;
             default -> ItemStack.EMPTY;
         };
     }
@@ -2086,8 +3048,25 @@ public final class Game {
             case 2 -> craftGrid[index] = s;
             case 4 -> craftGrid3[index] = s;
             case 6 -> armor[index] = s;
-            case 7 -> { if (openChest != null) openChest[index] = s; }
-            case 8 -> { if (openFurnace != null) setFurnaceSlot(index, s); }
+            case 7 -> {
+                if (openChest != null) openChest[index] = s;
+                // A7: push the slot edit to the authoritative host
+                if (client != null && containerType == CONTAINER_CHEST) {
+                    client.sendContainerSet(unpackX(containerPos), unpackY(containerPos),
+                            unpackZ(containerPos), 1, index, s);
+                }
+            }
+            case 8 -> {
+                if (openFurnace != null) setFurnaceSlot(index, s);
+                if (client != null && containerType == CONTAINER_FURNACE) {
+                    client.sendContainerSet(unpackX(containerPos), unpackY(containerPos),
+                            unpackZ(containerPos), 2, index, s);
+                }
+            }
+            case SLOT_ENCHANT_ITEM -> enchantItem = s;
+            case SLOT_BREW_BOTTLE -> brewBottles[index] = s;
+            case SLOT_BREW_INGREDIENT -> brewIngredient = s;
+            case SLOT_BREW_FUEL -> brewFuel = s;
             default -> { }
         }
     }
@@ -2108,62 +3087,87 @@ public final class Game {
             }
             return;
         }
-        // furnace output: take only
+        // furnace output: take only (left = one, right = whole stack)
         if (kind == 8 && index == 2) {
-            int taken = 0;
-            if (heldStack.isEmpty() && !slot.isEmpty()) {
-                taken = slot.count;
-                heldStack = slot;
-                setSlot(kind, index, ItemStack.EMPTY);
-            } else if (!heldStack.isEmpty() && !slot.isEmpty()
-                    && heldStack.id == slot.id) {
-                int space = Items.maxStack(slot.id) - heldStack.count;
-                taken = Math.min(space, slot.count);
-                heldStack = heldStack.withCount(heldStack.count + taken);
-                int left = slot.count - taken;
-                setSlot(kind, index, left > 0 ? slot.withCount(left) : ItemStack.EMPTY);
+            if (slot.isEmpty()) return;
+            int taken;
+            if (leftClick) {
+                if (heldStack.isEmpty()) {
+                    heldStack = slot.withCount(1);
+                    taken = 1;
+                } else if (heldStack.id == slot.id
+                        && heldStack.count < Items.maxStack(slot.id)) {
+                    heldStack = heldStack.withCount(heldStack.count + 1);
+                    taken = 1;
+                } else {
+                    return;
+                }
+            } else {
+                if (heldStack.isEmpty()) {
+                    heldStack = slot;
+                    taken = slot.count;
+                } else if (heldStack.id == slot.id) {
+                    int space = Items.maxStack(slot.id) - heldStack.count;
+                    taken = Math.min(space, slot.count);
+                    if (taken <= 0) return;
+                    heldStack = heldStack.withCount(heldStack.count + taken);
+                } else {
+                    return;
+                }
             }
-            if (taken > 0) {
-                VanillaData.onSmelted(slot.id);
-                VanillaData.onItemObtained(slot.id, taken);
-            }
+            int left = slot.count - taken;
+            setSlot(kind, index, left > 0 ? slot.withCount(left) : ItemStack.EMPTY);
+            VanillaData.onSmelted(slot.id);
+            VanillaData.onItemObtained(slot.id, taken);
             return;
         }
-        if (leftClick) {
-            if (heldStack.isEmpty()) {
+        // 26.2 mouse rules (user spec):
+        //   empty cursor: left = take ONE item, right = take the WHOLE stack
+        //   held stack:   left = place ONE (swap on a different id),
+        //                 right = place/merge the WHOLE stack (respect maxStack)
+        if (heldStack.isEmpty()) {
+            if (slot.isEmpty()) return;
+            if (leftClick) {
+                heldStack = slot.withCount(1);       // withCount keeps dmg/enchant
+                int left = slot.count - 1;
+                setSlot(kind, index, left > 0 ? slot.withCount(left) : ItemStack.EMPTY);
+            } else {
                 heldStack = slot;
                 setSlot(kind, index, ItemStack.EMPTY);
-            } else if (slot.isEmpty()) {
-                setSlot(kind, index, heldStack);
-                heldStack = ItemStack.EMPTY;
-            } else if (slot.id == heldStack.id) {
-                int space = Items.maxStack(slot.id) - slot.count;
-                int take = Math.min(space, heldStack.count);
-                setSlot(kind, index, slot.withCount(slot.count + take));
-                heldStack = heldStack.withCount(heldStack.count - take);
-                if (heldStack.count <= 0) heldStack = ItemStack.EMPTY;
-            } else {
-                setSlot(kind, index, heldStack);
-                heldStack = slot;
             }
         } else {
-            // right click: pick half / place one
-            if (heldStack.isEmpty()) {
-                if (!slot.isEmpty()) {
-                    int take = (slot.count + 1) / 2;
-                    heldStack = new ItemStack(slot.id, take);
-                    int left = slot.count - take;
-                    setSlot(kind, index, left > 0 ? slot.withCount(left) : ItemStack.EMPTY);
+            if (leftClick) {
+                if (slot.isEmpty()) {
+                    setSlot(kind, index, heldStack.withCount(1));
+                    heldStack = heldStack.count - 1 <= 0
+                            ? ItemStack.EMPTY : heldStack.withCount(heldStack.count - 1);
+                } else if (slot.id == heldStack.id
+                        && slot.count < Items.maxStack(slot.id)) {
+                    setSlot(kind, index, slot.withCount(slot.count + 1));
+                    heldStack = heldStack.count - 1 <= 0
+                            ? ItemStack.EMPTY : heldStack.withCount(heldStack.count - 1);
+                } else if (slot.id != heldStack.id) {
+                    // different id: vanilla swap
+                    setSlot(kind, index, heldStack);
+                    heldStack = slot;
                 }
             } else {
                 if (slot.isEmpty()) {
-                    setSlot(kind, index, new ItemStack(heldStack.id, 1));
-                    heldStack = heldStack.withCount(heldStack.count - 1);
-                } else if (slot.id == heldStack.id && slot.count < Items.maxStack(slot.id)) {
-                    setSlot(kind, index, slot.withCount(slot.count + 1));
-                    heldStack = heldStack.withCount(heldStack.count - 1);
+                    setSlot(kind, index, heldStack);
+                    heldStack = ItemStack.EMPTY;
+                } else if (slot.id == heldStack.id) {
+                    int space = Items.maxStack(slot.id) - slot.count;
+                    int move = Math.min(space, heldStack.count);
+                    if (move > 0) {
+                        setSlot(kind, index, slot.withCount(slot.count + move));
+                        heldStack = heldStack.count - move <= 0
+                                ? ItemStack.EMPTY : heldStack.withCount(heldStack.count - move);
+                    }
+                } else {
+                    // different id: vanilla swap
+                    setSlot(kind, index, heldStack);
+                    heldStack = slot;
                 }
-                if (heldStack.count <= 0) heldStack = ItemStack.EMPTY;
             }
         }
     }
@@ -2205,14 +3209,14 @@ public final class Game {
 
     private void updateCraftResult() {
         if (table3) {
-            byte[][] grid = new byte[3][3];
+            int[][] grid = new int[3][3];
             for (int i = 0; i < 9; i++) {
                 grid[i / 3][i % 3] = craftGrid3[i].isEmpty() ? Block.AIR : craftGrid3[i].id;
             }
             ItemStack m = Crafting.match(grid);
             craftResult3 = m == null ? ItemStack.EMPTY : m;
         } else {
-            byte[][] grid = new byte[2][2];
+            int[][] grid = new int[2][2];
             for (int i = 0; i < 4; i++) {
                 grid[i / 2][i % 2] = craftGrid[i].isEmpty() ? Block.AIR : craftGrid[i].id;
             }
@@ -2234,8 +3238,11 @@ public final class Game {
         if (client == null) {
             for (Mob m : mobs) {
                 if (!m.rayIntersects(ox, oy, oz, dir[0], dir[1], dir[2], Config.ATTACK_RANGE)) continue;
-                double d = Math.hypot(m.x - ox, m.y + m.height / 2 - oy);
-                d = Math.min(d, Math.hypot(m.z - oz, m.y + m.height / 2 - oy));
+                // A5: TRUE 3D distance (the old min(hypot(dx,dy), hypot(dz,dy))
+                // could report ~3.0 for a mob that is really 4.3 away, letting
+                // it win against a closer wall hit = punching through walls)
+                double mdx = m.x - ox, mdy = m.y + m.height / 2 - oy, mdz = m.z - oz;
+                double d = Math.sqrt(mdx * mdx + mdy * mdy + mdz * mdz);
                 if (d < mobDist) { mobDist = d; mobHit = m; }
             }
         } else {
@@ -2244,34 +3251,59 @@ public final class Game {
                 double hh = v.type == Mob.Type.PIG ? 0.9 : 1.8;
                 if (segmentAabb(ox, oy, oz, dir[0], dir[1], dir[2], Config.ATTACK_RANGE,
                         v.rx - hw, v.ry, v.rz - hw, v.rx + hw, v.ry + hh, v.rz + hw)) {
-                    double d = Math.hypot(v.rx - ox, v.ry + hh / 2 - oy);
+                    double d = Math.sqrt((v.rx - ox) * (v.rx - ox)
+                            + (v.ry + hh / 2 - oy) * (v.ry + hh / 2 - oy)
+                            + (v.rz - oz) * (v.rz - oz));
                     if (d < mobDist) { mobDist = d; mobHit = v; }
                 }
             }
         }
 
-        // 2) block hit distance
+        // 2) block hit distance (A5: exact 3D, to the block centre)
         World.Hit hit = world.raycast(ox, oy, oz, dir[0], dir[1], dir[2], Config.REACH);
         double blockDist = Double.MAX_VALUE;
         if (hit != null) {
-            blockDist = Math.hypot(hit.x + 0.5 - ox, hit.y + 0.5 - oy);
+            double bx = hit.x + 0.5 - ox, by = hit.y + 0.5 - oy, bz = hit.z + 0.5 - oz;
+            blockDist = Math.sqrt(bx * bx + by * by + bz * bz);
         }
 
         if (mobHit != null && mobDist <= Config.ATTACK_RANGE && mobDist <= blockDist) {
             if (mobHit instanceof Mob m) {
-                m.hurt(Items.attackDamage(inv.held().id), player.x, player.z);
+                m.hurt(meleeDamage(inv.held()), player.x, player.z);
                 m.applyKnockback(dir[0], dir[2], Config.ATTACK_KNOCKBACK);
                 if (m.dying) achieve("hunt", "Monster hunter");
                 Events.fire(Events.Type.ENTITY_DAMAGED, m.type.name());
                 wearHeldTool();   // weapons lose durability on hit
             } else if (client != null) {
-                client.sendMobHit(((NetMobView) mobHit).id);
+                // A10: the client tells the host how hard IT hits
+                client.sendMobHit(((NetMobView) mobHit).id, meleeDamage(inv.held()));
             }
             return true;
         }
         // No mob in reach: in survival the hold-to-mine loop takes over;
         // in creative the caller breaks instantly.
         return false;
+    }
+
+    /** Melee damage of the held stack: vanilla attack + Sharpness bonus,
+     *  all multiplied by the Strength potion effect. */
+    private int meleeDamage(ItemStack held) {
+        int dmg = Items.attackDamage(held.id);
+        if (held.enchantId == ItemStack.ENCH_SHARPNESS) {
+            dmg += held.enchantLevel;            // Sharpness +1/2/3 attack damage
+        }
+        return Math.max(1, Math.round(dmg * vitals.effectStrength));
+    }
+
+    /** Highest enchant level of the given id across the worn armor (0 = none). */
+    private int armorEnchantLevel(int enchId) {
+        int best = 0;
+        for (ItemStack s : armor) {
+            if (!s.isEmpty() && s.enchantId == enchId) {
+                best = Math.max(best, s.enchantLevel);
+            }
+        }
+        return best;
     }
 
     /** Begins (or restarts) classic hold-to-mine on the targeted block. */
@@ -2305,7 +3337,8 @@ public final class Game {
             return;
         }
         if (gameMode.instantBreak) {
-            if (leftHeld && target != null && actionCooldown <= 0) {
+            if (leftHeld && target != null && actionCooldown <= 0
+                    && ridingCart == null && ridingMob == null && ridingBoat == null) {
                 doBreak();
                 actionCooldown = Config.BLOCK_BREAK_REPEAT;
             }
@@ -2327,6 +3360,11 @@ public final class Game {
         // the right tool family mines much faster (wood 2x, stone 4x, iron 6x);
         // speed multipliers come from the vanilla data engine (hand = 1.0)
         speedMul *= VanillaData.toolSpeed(inv.held().id, target.block);
+        // Efficiency enchant: +30%/60%/100% mining speed on the held tool
+        ItemStack miningHeld = inv.held();
+        if (miningHeld.enchantId == ItemStack.ENCH_EFFICIENCY) {
+            speedMul *= 1f + 0.30f * Math.max(1, miningHeld.enchantLevel);
+        }
         mineProgress += (float) (dt * speedMul / Block.breakSeconds(target.block));
 
         // periodic dig-hit sound + swing while chipping away
@@ -2390,7 +3428,8 @@ public final class Game {
                 }
             }
         }
-        if (hit.block == Block.FURNACE || hit.block == Block.FURNACE_LIT) {
+        if (hit.block == Block.FURNACE || hit.block == Block.FURNACE_LIT
+                || hit.block == Block.SMOKER) {
             World.FurnaceState f = world.furnaces.remove(World.packPos(hit.x, hit.y, hit.z));
             if (f != null) {
                 for (ItemStack st : new ItemStack[] {f.input, f.fuel, f.output}) {
@@ -2399,17 +3438,28 @@ public final class Game {
                 }
             }
         }
+        // R3: a broken jukebox drops the inserted disc; a broken command block
+        // forgets its stored command (CommandBlocks session state)
+        if (hit.block == Block.JUKEBOX) {
+            int disc = MusicBlocks.onBreak(world, hit.x, hit.y, hit.z);
+            if (disc != 0 && !gameMode.unlimitedPlacement) {
+                items.add(new ItemEntity(disc, 1, hit.x + 0.5, hit.y + 0.5, hit.z + 0.5));
+            }
+        }
+        if (hit.block == Block.COMMAND_BLOCK) {
+            CommandBlocks.onBreak(world, hit.x, hit.y, hit.z);
+        }
         // --- doors and beds break as a pair ------------------------------------
         if (Block.isDoor(hit.block)) {
             int oy = Block.isDoorLower(hit.block) ? hit.y + 1 : hit.y - 1;
-            byte other = world.getBlock(hit.x, oy, hit.z);
+            int other = world.getBlock(hit.x, oy, hit.z);
             if (Block.isDoor(other)) world.setBlock(hit.x, oy, hit.z, Block.AIR);
         }
         if (Block.isBedPart(hit.block)) {
             // find the partner in the 4 horizontal neighbours
             int[][] dirs = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
             for (int[] d : dirs) {
-                byte nb = world.getBlock(hit.x + d[0], hit.y, hit.z + d[1]);
+                int nb = world.getBlock(hit.x + d[0], hit.y, hit.z + d[1]);
                 if (Block.isBedPart(nb) && nb != hit.block) {
                     world.setBlock(hit.x + d[0], hit.y, hit.z + d[1], Block.AIR);
                 }
@@ -2456,6 +3506,24 @@ public final class Game {
             } else {
                 drops.add(new ItemStack(Items.SEEDS, 1));
             }
+        } else if (hit.block >= Block.CARROT_CROP0 && hit.block <= Block.BEET_CROP3) {
+            // R3 crop families (carrot 296..299, potato 300..303, beet 304..307):
+            // ripe drops the vegetable (1-3 for carrot/potato) + beet seeds;
+            // younger stages drop one seed-equivalent back
+            int family = (hit.block - Block.CARROT_CROP0) / 4;
+            int stage = (hit.block - Block.CARROT_CROP0) % 4;
+            if (family == 0) {
+                drops.add(new ItemStack(Items.CARROT,
+                        stage >= 3 ? 1 + rng.nextInt(3) : 1));
+            } else if (family == 1) {
+                drops.add(new ItemStack(Items.POTATO,
+                        stage >= 3 ? 1 + rng.nextInt(3) : 1));
+            } else if (stage >= 3) {
+                drops.add(new ItemStack(Items.BEETROOT, 1));
+                drops.add(new ItemStack(Items.BEETROOT_SEEDS, 1 + rng.nextInt(2)));
+            } else {
+                drops.add(new ItemStack(Items.BEETROOT_SEEDS, 1));
+            }
         } else if (VanillaData.canHarvest(inv.held().id, hit.block)) {
             // vanilla rule: without the required tool tier the block still
             // breaks but yields nothing (the slow-down lives in updateMining)
@@ -2491,7 +3559,7 @@ public final class Game {
     private void doPlace() {
         if (target == null) return;
         // --- interact first: levers, tables, containers, doors, beds ---------
-        byte tb = target.block;
+        int tb = target.block;
         if (tb == Block.LEVER_OFF || tb == Block.LEVER_ON) {
             if (world.toggleLever(target.x, target.y, target.z)) {
                 sound.play3D(SoundManager.Channel.BLOCKS, "lever", 0.7f,
@@ -2513,8 +3581,68 @@ public final class Game {
             openChestAt(target.x, target.y, target.z);
             return;
         }
+        // ---- R3 integration: music blocks, command block, new containers ----
+        if (tb == Block.NOTE_BLOCK) {
+            MusicBlocks.useNoteBlock(world, target.x, target.y, target.z);
+            anim.triggerSwing();
+            return;
+        }
+        if (tb == Block.JUKEBOX) {
+            int r = MusicBlocks.useJukebox(world, target.x, target.y, target.z,
+                    inv.held().id);
+            if (r > 0) {
+                // ejected disc: back into the inventory (overflow drops)
+                int left = inv.add(r, 1);
+                if (left > 0) spawnItemStackDrop(r, left);
+                toast("Ejected " + Items.nameOf(r));
+                sound.playSelf(SoundManager.Channel.UI, "pop", 0.6f);
+                return;
+            }
+            if (r == 0) {
+                if (gameMode.consumesBlocks) inv.consume(inv.selected, 1);
+                anim.triggerSwing();
+                toast("Now playing");
+                return;
+            }
+            // r < 0: empty hand on an empty jukebox - fall through to place
+        }
+        if (tb == Block.COMMAND_BLOCK) {
+            CommandBlocks.openEditor(world, target.x, target.y, target.z);
+            return;
+        }
+        if (tb == Block.SHULKER_BOX || tb == Block.HOPPER) {
+            // shulker box: 27-slot World.chests array (hoppers transfer with it);
+            // hopper: its 5-slot transfer buffer, opened chest-style
+            ItemStack[] slots = world.chestAt(target.x, target.y, target.z);
+            openCartInventory(slots, tb == Block.HOPPER ? "Hopper" : "Shulker Box");
+            return;
+        }
+        if (tb == Block.ENDER_CHEST) {
+            // ONE shared inventory everywhere (vanilla rule) - the reserved
+            // Hoppers.ENDER_CHEST_KEY entry no real block position can hit
+            openCartInventory(world.chests.computeIfAbsent(Hoppers.ENDER_CHEST_KEY,
+                    k -> {
+                        ItemStack[] s = new ItemStack[27];
+                        java.util.Arrays.fill(s, ItemStack.EMPTY);
+                        return s;
+                    }), "Ender Chest");
+            return;
+        }
+        if (tb == Block.SMOKER) {
+            openFurnaceAt(target.x, target.y, target.z);
+            return;
+        }
         if (tb == Block.FURNACE || tb == Block.FURNACE_LIT) {
             openFurnaceAt(target.x, target.y, target.z);
+            return;
+        }
+        // 26.2: enchanting table + brewing stand screens
+        if (tb == Block.ENCHANT_TABLE) {
+            openEnchantAt(target.x, target.y, target.z);
+            return;
+        }
+        if (tb == Block.BREWING_STAND) {
+            openBrewingAt(target.x, target.y, target.z);
             return;
         }
         if (Block.isDoor(tb)) {
@@ -2525,8 +3653,12 @@ public final class Game {
             trySleep(target.x, target.y, target.z);
             return;
         }
-        // --- mob interaction (feed / tame) ------------------------------------
+        // --- mob interaction (feed / tame / trade) -----------------------------
         if (interactMob()) return;
+        // --- minecart interaction (ride / chest GUI / furnace fuel) ------------
+        if (interactMinecart()) return;
+        // --- R3-A: mount a saddled horse/camel or a boat -----------------------
+        if (interactRide()) return;
         ItemStack s = inv.held();
         if (s.isEmpty()) { toast("Empty slot - break blocks or craft (E)"); return; }
 
@@ -2569,6 +3701,74 @@ public final class Game {
             if (gameMode.consumesBlocks) inv.consume(inv.selected, 1);
             return;
         }
+        // --- 26.2 fluid items: bottle fill + buckets ---------------------------
+        // right-click with a glass bottle on a water SOURCE block -> water bottle
+        if (s.id == Items.GLASS_BOTTLE && tb == Block.WATER) {
+            if (gameMode.consumesBlocks) inv.consume(inv.selected, 1);
+            int left = inv.add(Items.POTION_WATER, 1);
+            if (left > 0) spawnItemStackDrop(Items.POTION_WATER, left);
+            sound.play3D(SoundManager.Channel.PLAYERS, "splash", 0.6f,
+                    target.x + 0.5, target.y + 0.5, target.z + 0.5);
+            toast("Filled a Water Bottle");
+            return;
+        }
+        // full buckets place a fluid source and return the empty bucket
+        if (s.id == Items.WATER_BUCKET || s.id == Items.LAVA_BUCKET) {
+            int fx = target.x + target.fx, fy2 = target.y + target.fy, fz = target.z + target.fz;
+            int at = world.getBlock(fx, fy2, fz);
+            if (!canReplace(at)) return;
+            int fluid = s.id == Items.WATER_BUCKET ? Block.WATER : Block.LAVA;
+            if (!world.setBlock(fx, fy2, fz, fluid)) return;
+            sound.play3D(SoundManager.Channel.PLAYERS, "splash", 0.7f,
+                    fx + 0.5, fy2 + 0.5, fz + 0.5);
+            if (gameMode.consumesBlocks) {
+                inv.consume(inv.selected, 1);
+                int left = inv.add(Items.BUCKET, 1);
+                if (left > 0) spawnItemStackDrop(Items.BUCKET, left);
+            }
+            return;
+        }
+        // minecart item on a rail block -> place a rideable cart on the rail
+        if (s.id == Items.MINECART && Block.isRail(tb)) {
+            carts.add(new com.mineclone.entity.Minecart(world,
+                    target.x + 0.5, target.y, target.z + 0.5));
+            if (gameMode.consumesBlocks) inv.consume(inv.selected, 1);
+            sound.playSelf(SoundManager.Channel.PLAYERS, "pop", 0.6f);
+            toast("Minecart placed");
+            return;
+        }
+        // R3-A: boat item on a water block spawns a rideable oak boat
+        if (s.id == Items.BOAT && Block.isWater(tb)) {
+            com.mineclone.entity.Boat.spawn(world,
+                    target.x + 0.5, target.y + 0.6, target.z + 0.5);
+            if (gameMode.consumesBlocks) inv.consume(inv.selected, 1);
+            sound.playSelf(SoundManager.Channel.PLAYERS, "pop", 0.6f);
+            toast("Boat placed");
+            return;
+        }
+        // redstone dust: the item places a wire cell on the clicked face
+        // (vanilla rule: any face is fine as long as the resulting wire cell
+        // has a solid block below it - the scheduled support check pops it
+        // later otherwise). Runs BEFORE the generic item rejection below.
+        if (s.id == Items.REDSTONE) {
+            int px = target.x + target.fx;
+            int py = target.y + target.fy;
+            int pz = target.z + target.fz;
+            if (!canReplace(world.getBlock(px, py, pz))) return;
+            if (!world.isSolid(px, py - 1, pz)) {
+                toast("Needs a solid block below");
+                return;
+            }
+            if (!world.setBlock(px, py, pz, Block.WIRE_OFF)) return;
+            VanillaData.onBlockPlaced(Block.WIRE_OFF);
+            sound.play3D(SoundManager.Channel.BLOCKS,
+                    "place_" + Block.soundMat(Block.WIRE_OFF), 0.6f,
+                    px + 0.5, py + 0.5, pz + 0.5);
+            if (gameMode.consumesBlocks) inv.consume(inv.selected, 1);
+            if (server != null) server.broadcastBlock(px, py, pz, Block.WIRE_OFF);
+            if (client != null) client.sendBlock(px, py, pz, Block.WIRE_OFF);
+            return;
+        }
         if (Items.isItem(s.id)) return;      // tools, bow, arrows never place
         Block heldDef = Block.by(s.id);
         if (heldDef == null || !heldDef.placeable) return;      // food etc. never places
@@ -2586,7 +3786,7 @@ public final class Game {
         int px = target.x + target.fx;
         int py = target.y + target.fy;
         int pz = target.z + target.fz;
-        byte at = world.getBlock(px, py, pz);
+        int at = world.getBlock(px, py, pz);
         if (at != Block.AIR && (Block.by(at) == null || !Block.by(at).replaceable)) return;
         // wire and levers need solid ground (support check pops them later)
         if ((s.id == Block.WIRE_OFF || s.id == Block.WIRE_ON
@@ -2595,7 +3795,7 @@ public final class Game {
             toast("Needs a solid block below");
             return;
         }
-        byte placeId = (s.id == Block.WIRE_ON) ? Block.WIRE_OFF : s.id;
+        int placeId = (s.id == Block.WIRE_ON) ? Block.WIRE_OFF : s.id;
         if (Block.by(placeId) != null && Block.by(placeId).solid && player.intersectsBlock(px, py, pz)) return;
         if (!world.setBlock(px, py, pz, placeId)) return;
         VanillaData.onBlockPlaced(placeId);
@@ -2606,6 +3806,61 @@ public final class Game {
         if (client != null) client.sendBlock(px, py, pz, placeId);
     }
 
+    /**
+     * R3-B dispatcher entry: routes one right-click through
+     * ItemBehavior.useItem and applies the returned UseResult (consumption,
+     * tool wear, sounds, toasts, container/book screens, elytra equip).
+     * Returns true when the click was consumed (caller must not place).
+     */
+    private boolean applyUseItemBehavior(ItemStack held) {
+        int tx = 0, ty = 0, tz = 0, tb = Block.AIR;
+        if (target != null) {
+            tx = target.x; ty = target.y; tz = target.z; tb = target.block;
+        }
+        ItemBehavior.UseResult r = ItemBehavior.useItem(this, world, player, inv,
+                held.id, held, gameMode.consumesBlocks, tx, ty, tz, tb);
+        if (!r.consumed) return false;
+        if (r.consumeItem && gameMode.consumesBlocks) inv.consume(inv.selected, 1);
+        if (r.wearTool) wearHeldTool();
+        if (r.consumeAmmo > 0 && gameMode.consumesBlocks) consumeOne(r.consumeAmmo);
+        if (r.swing) anim.triggerSwing();
+        if (r.toast != null) toast(r.toast);
+        if (r.sound != null) {
+            sound.playSelf(SoundManager.Channel.PLAYERS, r.sound, r.soundVol);
+        }
+        if (r.sound3D != null) {
+            sound.play3D(SoundManager.Channel.PLAYERS, r.sound3D, r.soundVol,
+                    r.sx, r.sy, r.sz);
+        }
+        if (r.splash && particles != null) {
+            particles.spawnSplash(player.x, player.y + 0.2, player.z);
+        }
+        if (r.equipChest != null) {
+            // elytra (or any R3 chest gear) swaps into the armor chest slot
+            ItemStack old = armor[1];
+            armor[1] = r.equipChest;
+            if (!held.isEmpty()) inv.set(inv.selected, old.isEmpty()
+                    ? ItemStack.EMPTY : old);
+            sound.playSelf(SoundManager.Channel.PLAYERS, "pop", 0.5f);
+            toast("Equipped " + Items.nameOf(r.equipChest.id));
+        }
+        if (r.openContainer && r.container != null) {
+            // backpack (and any per-stack container ItemBehavior opens)
+            openCartInventory(r.container, Items.nameOf(held.id));
+        }
+        if (r.openBook) {
+            openBookStack = held;
+            bookReadOnly = r.bookReadOnly;
+            bookPage = 0;
+            bookEdit.setLength(0);
+            String[] pages = ItemBehavior.pagesOf(held);
+            if (pages != null && pages.length > 0 && pages[0] != null) {
+                bookEdit.append(pages[0]);
+            }
+        }
+        return true;
+    }
+
     private static int atlasTilesYellow() { return TextureAtlas.T_WHEAT; }
 
     // ---- Containers -----------------------------------------------------------
@@ -2614,6 +3869,9 @@ public final class Game {
         containerType = CONTAINER_CHEST;
         containerPos = World.packPos(x, y, z);
         openChest = world.chestAt(x, y, z);
+        // A7: a client does not roll chest loot itself - ask the host for
+        // the real contents instead of showing an empty local copy.
+        if (client != null) client.sendContainerReq(x, y, z, 1);
         gotoMode(Mode.INV);
         table3 = false;
         setMouseCaptured(false);
@@ -2625,6 +3883,8 @@ public final class Game {
         containerType = CONTAINER_FURNACE;
         containerPos = World.packPos(x, y, z);
         openFurnace = world.furnaceAt(x, y, z);
+        // A7: client furnace state lives on the host; request a snapshot.
+        if (client != null) client.sendContainerReq(x, y, z, 2);
         gotoMode(Mode.INV);
         table3 = false;
         setMouseCaptured(false);
@@ -2633,6 +3893,9 @@ public final class Game {
     }
 
     private void closeInventory() {
+        // 26.2: an open recipe book restores the grid/input it snapshotted
+        // when it opened (its auto-fill items first return to the inventory)
+        if (recipeBookOpen) closeRecipeBook();
         // return crafting-grid + cursor items to the inventory
         for (int i = 0; i < craftGrid.length; i++) {
             ItemStack s = craftGrid[i];
@@ -2650,6 +3913,33 @@ public final class Game {
                 craftGrid3[i] = ItemStack.EMPTY;
             }
         }
+        // 26.2: enchant / brewing / trade screens return their staged items
+        if (!enchantItem.isEmpty()) {
+            int left = inv.add(enchantItem.id, enchantItem.count);
+            if (left > 0) spawnItemStackDrop(enchantItem.id, left);
+            enchantItem = ItemStack.EMPTY;
+        }
+        for (int i = 0; i < brewBottles.length; i++) {
+            ItemStack s = brewBottles[i];
+            if (!s.isEmpty()) {
+                int left = inv.add(s.id, s.count);
+                if (left > 0) spawnItemStackDrop(s.id, left);
+                brewBottles[i] = ItemStack.EMPTY;
+            }
+        }
+        if (!brewIngredient.isEmpty()) {
+            int left = inv.add(brewIngredient.id, brewIngredient.count);
+            if (left > 0) spawnItemStackDrop(brewIngredient.id, left);
+            brewIngredient = ItemStack.EMPTY;
+        }
+        if (!brewFuel.isEmpty()) {
+            int left = inv.add(brewFuel.id, brewFuel.count);
+            if (left > 0) spawnItemStackDrop(brewFuel.id, left);
+            brewFuel = ItemStack.EMPTY;
+        }
+        brewProgress = 0;
+        brewFuelOps = 0;
+        tradeMob = null;
         if (!heldStack.isEmpty()) {
             int left = inv.add(heldStack.id, heldStack.count);
             if (left > 0) spawnItemStackDrop(heldStack.id, left);
@@ -2662,6 +3952,8 @@ public final class Game {
         containerType = CONTAINER_NONE;
         openChest = null;
         openFurnace = null;
+        creativePage = 0;
+        creativeCat = 0;
         gotoMode(Mode.PLAY);
         setMouseCaptured(true);
         if (wasChest) {
@@ -2701,10 +3993,15 @@ public final class Game {
     }
 
     private void frameInputComputer() {
-        // quick physical exit (E), independent of the OS layer
-        if (input.consumePressed(GLFW.GLFW_KEY_E)) {
-            closeComputer();
-            return;
+        // quick physical exit (E) - only from the desktop: while an app
+        // window is focused the OS owns the keyboard (typing 'e' in Notepad
+        // or pressing it inside Minecraft 2D must not shut the computer
+        // down); ESC or the X button exit from inside an app.
+        if (openComputer == null || !openComputer.appHasFocus()) {
+            if (input.consumePressed(GLFW.GLFW_KEY_E)) {
+                closeComputer();
+                return;
+            }
         }
         if (openComputer != null) {
             openComputer.handleInput(input, mouseGui());
@@ -2743,7 +4040,7 @@ public final class Game {
         ui.quad(sx - 2, sy - 2, sw + 4, sh + 4, 0, 0, 0, 1);
 
         // bezel brand + power LED + button
-        ui.text(mx + 22, my + mh - 18, "AtlasOS 3 - ATLASCRAFT PC", 1f, 0.55f, 0.57f, 0.62f, 0.85f);
+        ui.text(mx + 22, my + mh - 18, "AtlasOS 0.1 - ATLASCRAFT PC", 1f, 0.55f, 0.57f, 0.62f, 0.85f);
         ui.quad(mx + mw - 34, my + mh - 17, 10, 8, 0.05f, 0.05f, 0.06f, 1);
         boolean on = openComputer != null;
         ui.quad(mx + mw - 32, my + mh - 15, 6, 4,
@@ -2759,11 +4056,11 @@ public final class Game {
     // ---- Doors, beds, mob interactions -----------------------------------------
 
     private void toggleDoorAt(int x, int y, int z) {
-        byte id = world.getBlock(x, y, z);
+        int id = world.getBlock(x, y, z);
         // operate on the lower half so both halves swing together
         int by = Block.isDoorLower(id) ? y : y - 1;
-        byte lower = world.getBlock(x, by, z);
-        byte upper = world.getBlock(x, by + 1, z);
+        int lower = world.getBlock(x, by, z);
+        int upper = world.getBlock(x, by + 1, z);
         if (!Block.isDoor(lower) || !Block.isDoor(upper)) return;
         world.setBlock(x, by, z, Block.toggleDoor(lower));
         world.setBlock(x, by + 1, z, Block.toggleDoor(upper));
@@ -2778,13 +4075,13 @@ public final class Game {
     private void placeDoor(World.Hit hit) {
         int px = hit.x + hit.fx, py = hit.y + hit.fy, pz = hit.z + hit.fz;
         // panel against the clicked face
-        byte lower = hit.fz > 0 ? Block.DOOR_LOWER_N
+        int lower = hit.fz > 0 ? Block.DOOR_LOWER_N
                 : hit.fz < 0 ? Block.DOOR_LOWER_S
                 : hit.fx > 0 ? Block.DOOR_LOWER_W
                 : Block.DOOR_LOWER_E;
-        byte upper = Block.doorOtherHalf(lower);
-        byte atL = world.getBlock(px, py, pz);
-        byte atU = world.getBlock(px, py + 1, pz);
+        int upper = Block.doorOtherHalf(lower);
+        int atL = world.getBlock(px, py, pz);
+        int atU = world.getBlock(px, py + 1, pz);
         if (!canReplace(atL) || !canReplace(atU)) return;
         if (player.intersectsBlock(px, py, pz) || player.intersectsBlock(px, py + 1, pz)) return;
         if (!world.setBlock(px, py, pz, lower)) return;
@@ -2792,11 +4089,20 @@ public final class Game {
         sound.play3D(SoundManager.Channel.BLOCKS, "place_wood", 0.6f,
                 px + 0.5, py + 0.5, pz + 0.5);
         if (gameMode.consumesBlocks) inv.consume(inv.selected, 1);
-        if (server != null) server.broadcastBlock(px, py, pz, lower);
-        if (client != null) client.sendBlock(px, py + 1, pz, upper);
+        // A6: BOTH door halves must cross the network - the host broadcast
+        // only the lower half and the client only sent the upper half, so the
+        // other side always saw a floating half-door.
+        if (server != null) {
+            server.broadcastBlock(px, py, pz, lower);
+            server.broadcastBlock(px, py + 1, pz, upper);
+        }
+        if (client != null) {
+            client.sendBlock(px, py, pz, lower);
+            client.sendBlock(px, py + 1, pz, upper);
+        }
     }
 
-    private boolean canReplace(byte id) {
+    private boolean canReplace(int id) {
         return id == Block.AIR || (Block.by(id) != null && Block.by(id).replaceable);
     }
 
@@ -2836,6 +4142,18 @@ public final class Game {
         achieve("sleep", "Sweet dreams");
     }
 
+    /** True when the crosshair block opens a screen or toggles (levers,
+     *  tables, containers, doors, beds) - potions must not drink over it. */
+    private boolean targetInteractable() {
+        if (target == null) return false;
+        int tb = target.block;
+        return tb == Block.LEVER_OFF || tb == Block.LEVER_ON
+                || tb == Block.CRAFT_TABLE || tb == Block.COMPUTER || tb == Block.CHEST
+                || tb == Block.FURNACE || tb == Block.FURNACE_LIT
+                || tb == Block.ENCHANT_TABLE || tb == Block.BREWING_STAND
+                || Block.isDoor(tb) || Block.isBedPart(tb);
+    }
+
     /** Feed / tame the mob under the crosshair. True when handled. */
     private boolean interactMob() {
         double[] dir = player.lookDir();
@@ -2849,6 +4167,11 @@ public final class Game {
             if (d < bestD) { bestD = d; best = m; }
         }
         if (best == null) return false;
+        // 26.2: villagers open the trade screen (works with an empty hand too)
+        if (best.type == Mob.Type.VILLAGER && !best.dying) {
+            openTrade(best);
+            return true;
+        }
         ItemStack held = inv.held();
         if (held.isEmpty()) return false;
         boolean consumed = false;
@@ -2865,11 +4188,258 @@ public final class Game {
             best.startLove();
             consumed = true;
         }
+        // ---- R3-A: new-mob right-clicks ------------------------------------
+        if (!consumed) {
+            if (best.feed(held.id)) {
+                consumed = true;                       // breeding food per type
+            } else if (best.applySaddle()) {
+                consumed = true;
+                toast("Horse saddled - right-click it to ride");
+            } else if (held.id == Items.HORSE_ARMOR_GOLD && best.applyHorseArmor(2)) {
+                consumed = true;
+                toast("Golden horse armor equipped");
+            } else if (held.id == Items.HORSE_ARMOR_DIAMOND && best.applyHorseArmor(3)) {
+                consumed = true;
+                toast("Diamond horse armor equipped");
+            } else if (held.id == Items.HORSE_ARMOR_IRON && best.applyHorseArmor(1)) {
+                consumed = true;
+                toast("Iron horse armor equipped");
+            } else if (player.sneaking && best.toggleCatSit()) {
+                consumed = true;                       // tamed cat sit/stand
+            } else if (held.id == Items.LEAD) {
+                best.leadHolderId = 0;                 // holder 0 = the local player
+                consumed = true;
+                toast("Lead attached (it follows you)");
+            }
+        }
         if (consumed) {
             if (gameMode.consumesBlocks) inv.consume(inv.selected, 1);
             particles.spawnDigPuff(atlas, TextureAtlas.T_APPLE, best.x, best.y + best.height + 0.3, best.z);
         }
         return consumed;
+    }
+
+    /**
+     * Right-clicking a placed minecart rides it (A3 owns the physics; the
+     * camera follows because the player position snaps to the cart).
+     */
+    private boolean interactMinecart() {
+        double[] dir = player.lookDir();
+        double ox = player.eyeX(), oy = player.eyeY(), oz = player.eyeZ();
+        com.mineclone.entity.Minecart best = null;
+        double bestD = Double.MAX_VALUE;
+        for (com.mineclone.entity.Minecart c : carts) {
+            if (!c.rayIntersects(ox, oy, oz, dir[0], dir[1], dir[2], Config.ATTACK_RANGE)) continue;
+            double d = Math.hypot(c.x - ox, c.z - oz);
+            if (d < bestD) { bestD = d; best = c; }
+        }
+        if (best == null) return false;
+        // R3-A: variant carts interact before the plain ride
+        if (best.isChestCart()) {
+            openCartInventory(best.inventory(), "Minecart with Chest");
+            return true;
+        }
+        if (best.isFurnaceCart() && !inv.held().isEmpty() && best.addFuel(inv.held().id)) {
+            if (gameMode.consumesBlocks) inv.consume(inv.selected, 1);
+            sound.playSelf(SoundManager.Channel.PLAYERS, "pop", 0.6f);
+            toast("Furnace cart fueled");
+            anim.triggerSwing();
+            return true;
+        }
+        rideCart(best);
+        return true;
+    }
+
+    /** Opens a 27-slot (or smaller) container array in the shared chest-like
+     *  screen: chest-minecart inventories, backpack/shulker stacks, hoppers. */
+    private void openCartInventory(ItemStack[] slots, String title) {
+        containerType = slots.length == 27 ? CONTAINER_CHEST : CONTAINER_SMALL;
+        smallContainerTitle = title;
+        containerPos = 0;
+        openChest = slots;
+        gotoMode(Mode.INV);
+        table3 = false;
+        setMouseCaptured(false);
+        updateCraftResult();
+        sound.playSelf(SoundManager.Channel.UI, "chest_open", 0.6f);
+    }
+
+    /**
+     * R3-A: right-click a mountable animal (saddled horse / camel) or a boat
+     * in reach mounts it (controls reroute in updateMinecarts).
+     */
+    private boolean interactRide() {
+        double[] dir = player.lookDir();
+        double ox = player.eyeX(), oy = player.eyeY(), oz = player.eyeZ();
+        Mob best = null;
+        double bestD = Double.MAX_VALUE;
+        for (Mob m : mobs) {
+            if (m.dying || m.dead) continue;
+            if (!m.mountable(m)) continue;
+            if (!m.rayIntersects(ox, oy, oz, dir[0], dir[1], dir[2], Config.ATTACK_RANGE)) continue;
+            double d = Math.hypot(m.x - ox, m.z - oz);
+            if (d < bestD) { bestD = d; best = m; }
+        }
+        if (best != null) {
+            best.mountRider();
+            ridingMob = best;
+            com.mineclone.data.VanillaData.triggerAdvancement("r3/equestrian");
+            toast("Riding " + best.type.name().toLowerCase() + " (sneak to get off)");
+            sound.playSelf(SoundManager.Channel.PLAYERS, "pop", 0.5f);
+            return true;
+        }
+        com.mineclone.entity.Boat boat = null;
+        bestD = Double.MAX_VALUE;
+        synchronized (com.mineclone.entity.Boat.LIVE) {
+            for (com.mineclone.entity.Boat b : com.mineclone.entity.Boat.LIVE) {
+                if (b.dead || b.riddenByPlayer) continue;
+                if (!b.rayIntersects(ox, oy, oz, dir[0], dir[1], dir[2], Config.ATTACK_RANGE)) continue;
+                double d = Math.hypot(b.x - ox, b.z - oz);
+                if (d < bestD) { bestD = d; boat = b; }
+            }
+        }
+        if (boat != null) {
+            boat.riddenByPlayer = true;
+            ridingBoat = boat;
+            toast("Riding boat (sneak to get off)");
+            sound.playSelf(SoundManager.Channel.PLAYERS, "pop", 0.5f);
+            return true;
+        }
+        return false;
+    }
+
+    /** Mounts a minecart (input is rerouted to cart controls while riding). */
+    private void rideCart(com.mineclone.entity.Minecart c) {
+        ridingCart = c;
+        c.riddenByPlayer = true;
+        toast("Riding minecart (sneak to get off)");
+        sound.playSelf(SoundManager.Channel.PLAYERS, "pop", 0.5f);
+    }
+
+    /** Ends the current ride and pops the player back on top of the cart. */
+    private void dismountCart() {
+        if (ridingCart == null) return;
+        ridingCart.riddenByPlayer = false;
+        ridingCart.dismount();
+        player.y = ridingCart.y + 1.05;
+        player.prevY = player.y;
+        player.vy = 0;
+        ridingCart = null;
+    }
+
+    /** Advances every placed minecart and applies the riding camera-follow.
+     *  R3-A: horse/camel + boat rides are driven through the same control
+     *  blocks (fwd/strafe intent, sneak dismount, camera snap). */
+    private void updateMinecarts(double dt) {
+        if (ridingCart != null) {
+            // forward/back keys drive the cart (A3 physics handles motion)
+            int drive = player.intent.forward ? 1 : player.intent.back ? -1 : 0;
+            ridingCart.control(drive);
+            if (player.sneaking || player.intent.descendHeld) {
+                dismountCart();
+                return;
+            }
+        }
+        // ---- R3-A: ridden horse / camel ---------------------------------------
+        if (ridingMob != null) {
+            if (ridingMob.dead || ridingMob.dying) {
+                ridingMob.riddenByPlayer = false;
+                ridingMob = null;
+            } else {
+                ridingMob.controlRide(player.intent.sprint ? 1 : 0,
+                        player.intent.forward ? 1f : player.intent.back ? -1f : 0f,
+                        (player.intent.left ? 1f : 0f) - (player.intent.right ? 1f : 0f),
+                        player.intent.jumpHeld);
+                if (player.sneaking || player.intent.descendHeld) {
+                    dismountMob();
+                    return;
+                }
+            }
+        }
+        // ---- R3-A: ridden boat --------------------------------------------------
+        if (ridingBoat != null) {
+            if (ridingBoat.dead) {
+                ridingBoat = null;
+            } else {
+                float fwd = (player.intent.forward ? 1f : 0f)
+                        - (player.intent.back ? 1f : 0f);
+                float strafe = (player.intent.left ? 1f : 0f)
+                        - (player.intent.right ? 1f : 0f);
+                ridingBoat.controlRide(fwd, strafe);
+                if (player.sneaking || player.intent.descendHeld) {
+                    dismountBoat();
+                    return;
+                }
+            }
+        }
+        for (com.mineclone.entity.Minecart c : carts) {
+            c.update(world, dt);
+        }
+        if (ridingCart != null) {
+            // camera-follow: the player rides at the cart position (no self
+            // physics this tick, so terrain collisions come from the cart)
+            player.x = ridingCart.x;
+            player.y = ridingCart.y;
+            player.z = ridingCart.z;
+            player.prevX = player.x;
+            player.prevY = player.y;
+            player.prevZ = player.z;
+            player.vx = ridingCart.vx;
+            player.vz = ridingCart.vz;
+            player.vy = 0;
+            player.onGround = true;
+            player.flying = false;
+            fallPeakY = player.y;
+        } else if (ridingMob != null) {
+            // camera-follow on the mount (ridePhysics runs inside Mob.update)
+            player.x = ridingMob.x;
+            player.y = ridingMob.y;
+            player.z = ridingMob.z;
+            player.prevX = player.x;
+            player.prevY = player.y;
+            player.prevZ = player.z;
+            player.vx = ridingMob.vx;
+            player.vz = ridingMob.vz;
+            player.vy = 0;
+            player.onGround = true;
+            player.flying = false;
+            fallPeakY = player.y;
+        } else if (ridingBoat != null) {
+            // camera-follow on the boat hull (the boat sits at the surface)
+            player.x = ridingBoat.x;
+            player.y = ridingBoat.y;
+            player.z = ridingBoat.z;
+            player.prevX = player.x;
+            player.prevY = player.y;
+            player.prevZ = player.z;
+            player.vx = ridingBoat.vx;
+            player.vz = ridingBoat.vz;
+            player.vy = 0;
+            player.onGround = true;
+            player.flying = false;
+            fallPeakY = player.y;
+        }
+    }
+
+    /** Ends the mount ride and pops the player on top of the animal. */
+    private void dismountMob() {
+        if (ridingMob == null) return;
+        ridingMob.dismountRider();
+        player.y = ridingMob.y + ridingMob.height + 0.1;
+        player.prevY = player.y;
+        player.vy = 0;
+        ridingMob = null;
+    }
+
+    /** Ends the boat ride and pops the player onto the hull. */
+    private void dismountBoat() {
+        if (ridingBoat == null) return;
+        ridingBoat.riddenByPlayer = false;
+        ridingBoat.dismount();
+        player.y = ridingBoat.y + 0.6;
+        player.prevY = player.y;
+        player.vy = 0;
+        ridingBoat = null;
     }
 
     /** Pairs two loving animals of the same type and spawns a baby. */
@@ -2910,6 +4480,11 @@ public final class Game {
         if (held.isEmpty()) return;
         int max = Items.maxDurability(held.id);
         if (max <= 0) return;
+        // Unbreaking: durability is consumed only 50%/33%/25% of the time
+        if (held.enchantId == ItemStack.ENCH_UNBREAKING
+                && rng.nextDouble() >= 1.0 / (Math.min(3, held.enchantLevel) + 1)) {
+            return;
+        }
         int dmg = held.dmg + 1;
         if (dmg >= max) {
             inv.set(inv.selected, ItemStack.EMPTY);
@@ -2928,6 +4503,11 @@ public final class Game {
             if (s.isEmpty()) continue;
             int max = Items.maxDurability(s.id);
             if (max <= 0) continue;
+            // Unbreaking armor takes hits 50%/33%/25% of the time
+            if (s.enchantId == ItemStack.ENCH_UNBREAKING
+                    && rng.nextDouble() >= 1.0 / (Math.min(3, s.enchantLevel) + 1)) {
+                continue;
+            }
             int dmg = s.dmg + 1;
             if (dmg >= max) {
                 armor[i] = ItemStack.EMPTY;
@@ -2959,12 +4539,12 @@ public final class Game {
     // ---- Furnace smelting -------------------------------------------------------
 
     /** Seconds of burn time each fuel item provides (vanilla data engine). */
-    private static float fuelSeconds(byte id) {
+    private static float fuelSeconds(int id) {
         return VanillaData.fuelSeconds(id);
     }
 
     /** The smelt result of an input, or AIR (vanilla data engine). */
-    private static byte smeltResult(byte id) {
+    private static int smeltResult(int id) {
         return VanillaData.smeltResult(id);
     }
 
@@ -2975,14 +4555,18 @@ public final class Game {
             Map.Entry<Long, World.FurnaceState> e = it.next();
             long key = e.getKey();
             int x = unpackX(key), y = unpackY(key), z = unpackZ(key);
-            byte block = world.getBlock(x, y, z);
-            if (block != Block.FURNACE && block != Block.FURNACE_LIT) {
+            int block = world.getBlock(x, y, z);
+            if (block != Block.FURNACE && block != Block.FURNACE_LIT
+                    && block != Block.SMOKER) {
                 it.remove();                    // furnace was broken
                 continue;
             }
             World.FurnaceState f = e.getValue();
-            byte result = f.input.isEmpty() ? Block.AIR : smeltResult(f.input.id);
+            int result = f.input.isEmpty() ? Block.AIR : smeltResult(f.input.id);
             int smeltN = result == Block.AIR ? 1 : Math.max(1, VanillaData.smeltCount(f.input.id));
+            // R3: the smoker smelts food at twice the furnace speed
+            boolean isSmoker = block == Block.SMOKER;
+            float cookDuration = isSmoker && Block.isFood(result) ? 5f : 10f;
             boolean canSmelt = result != Block.AIR
                     && (f.output.isEmpty() || (f.output.id == result
                         && f.output.count + smeltN <= Items.maxStack(result)));
@@ -2999,7 +4583,7 @@ public final class Game {
                 f.burnSeconds -= (float) dt;
                 if (canSmelt) {
                     f.cookSeconds += (float) dt;
-                    if (f.cookSeconds >= 10f) {
+                    if (f.cookSeconds >= cookDuration) {
                         f.cookSeconds = 0f;
                         f.input = f.input.count > 1 ? f.input.withCount(f.input.count - 1) : ItemStack.EMPTY;
                         f.output = f.output.isEmpty() ? new ItemStack(result, smeltN)
@@ -3013,7 +4597,8 @@ public final class Game {
                 f.cookSeconds = Math.max(0f, f.cookSeconds - (float) dt * 2f);
             }
             boolean burning = f.burning();
-            if (burning != wasBurning) {
+            // the smoker keeps its own block id (no lit variant exists)
+            if (burning != wasBurning && block != Block.SMOKER) {
                 world.setBlock(x, y, z, burning ? Block.FURNACE_LIT : Block.FURNACE);
             }
         }
@@ -3068,7 +4653,13 @@ public final class Game {
             dmg = Math.max(1, Math.round(dmg * (1f - 0.04f * pts)));
             wearArmor();
         }
+        // Protection enchant on worn armor: -8%/16%/24% of the remaining hit
+        int prot = armorEnchantLevel(ItemStack.ENCH_PROTECTION);
+        if (prot > 0) {
+            dmg = Math.max(1, Math.round(dmg * (1f - 0.08f * Math.min(3, prot))));
+        }
         vitals.damage(dmg);
+        com.mineclone.data.Stats.noteDamage(dmg);
         hurtFlash = 0.4f;
         hurtTilt = (rng.nextBoolean() ? 1 : -1) * 0.10f;   // hurt camera wobble
         sound.playSelf(SoundManager.Channel.PLAYERS, "hurt", 0.75f);
@@ -3076,8 +4667,27 @@ public final class Game {
             gotoMode(Mode.DEAD);
             setMouseCaptured(false);
             addChat(null, "You died!");
+            com.mineclone.data.Stats.noteDeath();
             if (gameMode.dropItemsOnDeath) dropEverything();
         }
+    }
+
+    /**
+     * R3-B shield path: physical attacks route through here BEFORE the plain
+     * damage math - an active shield (offhand passive, main-hand raised) in
+     * the 60-degree front cone fully blocks the hit, wears 1 durability and
+     * plays shield_block. Environmental damage (fall / drown / lava) still
+     * calls damagePlayer directly (vanilla shields do not stop those).
+     */
+    private void damagePlayerFrom(int dmg, boolean knock, double srcX, double srcZ) {
+        if (gameMode.immuneToDamage || vitals.hp <= 0 || dmg <= 0) return;
+        ItemBehavior.BlockResult br = ItemBehavior.applyShieldBlock(
+                dmg, srcX, srcZ, player.x, player.z, inv);
+        if (br.blocked) {
+            sound.playSelf(SoundManager.Channel.PLAYERS, "shield_block", 0.8f);
+            return;                                   // 0 damage (full block)
+        }
+        damagePlayer(Math.max(1, br.dmg), knock);
     }
 
     /** Scatter the whole inventory + cursor + crafting grid at death. */
@@ -3146,14 +4756,20 @@ public final class Game {
     }
 
     private List<String> executeCommand(String cmd) {
+        // "Allow Cheats" gate: when it is OFF in Options (persisted in
+        // options.txt) every / command is rejected, like vanilla.
+        if (!Options.get().allowCheats()) {
+            return List.of("Cheats are disabled - enable 'Allow Cheats' in Options");
+        }
         String[] parts = cmd.substring(1).trim().split("\\s+");
         List<String> out = new ArrayList<>();
         String c = parts[0].toLowerCase();
         switch (c) {
             case "help" -> {
                 out.add("/time day|night|<0-1>   /give <block> [n]");
-                out.add("/tp <x> <y> <z>   /seed   /clear");
-                out.add("/gamemode survival|creative   /weather clear|rain|thunder");
+                out.add("/tp <x> <y> <z> | village   /seed   /clear");
+                out.add("/locate <structure>   /gamemode s|c   /weather clear|rain|thunder");
+                out.add("structures: village, castle, temple, shipwreck, mineshaft, ravine");
             }
             case "time" -> {
                 if (parts.length < 2) { out.add("Usage: /time day|night|<0-1>"); break; }
@@ -3175,7 +4791,7 @@ public final class Game {
             }
             case "give" -> {
                 if (parts.length < 2) { out.add("Usage: /give <block> [count]"); break; }
-                byte id = findBlock(parts[1]);
+                int id = findBlock(parts[1]);
                 if (id < 0) { out.add("Unknown block: " + parts[1]); break; }
                 int n = 1;
                 if (parts.length >= 3) {
@@ -3183,10 +4799,29 @@ public final class Game {
                     catch (NumberFormatException ignored) {}
                 }
                 int left = inv.add(id, n);
-                out.add("Gave " + (n - left) + " x " + Items.nameOf(id));
+                int added = n - left;
+                // A14: an empty-handed give used to print "Gave 999 x Air"
+                out.add(added > 0 && id != Block.AIR
+                        ? "Gave " + added + " x " + Items.nameOf(id)
+                        : "Nothing given (no room or invalid item)");
             }
             case "tp" -> {
-                if (parts.length < 4) { out.add("Usage: /tp x y z"); break; }
+                // "/tp village" (or any structure name) teleports to the
+                // nearest located structure; "/tp x y z" is the classic form.
+                if (parts.length == 2 && !isNumber(parts[1])) {
+                    double[] loc = locateStructure(parts[1]);
+                    if (loc == null) {
+                        out.add("No " + parts[1] + " found within range");
+                    } else {
+                        player.setPosition(loc[0], loc[1], loc[2],
+                                player.yaw, player.pitch, false);
+                        fallPeakY = loc[1];
+                        out.add(String.format("Teleported to the nearest %s (%.0f, %d, %.0f)",
+                                parts[1], loc[0], (int) loc[1], loc[2]));
+                    }
+                    break;
+                }
+                if (parts.length < 4) { out.add("Usage: /tp x y z  |  /tp village"); break; }
                 try {
                     double x = Double.parseDouble(parts[0].isEmpty() ? "0" : parts[1]);
                     double y = Double.parseDouble(parts[2]);
@@ -3195,7 +4830,19 @@ public final class Game {
                     fallPeakY = y;
                     out.add(String.format("Teleported to %.1f %.1f %.1f", x, y, z));
                 } catch (NumberFormatException e) {
-                    out.add("Usage: /tp x y z");
+                    out.add("Usage: /tp x y z  |  /tp village");
+                }
+            }
+            case "locate" -> {
+                String kind = parts.length >= 2 ? parts[1] : "village";
+                double[] loc = locateStructure(kind);
+                if (loc == null) {
+                    out.add("No " + kind + " found within range");
+                } else {
+                    double dist = Math.sqrt(Math.pow(loc[0] - player.x, 2)
+                            + Math.pow(loc[2] - player.z, 2));
+                    out.add(String.format("The nearest %s is at %d, %d, %d (%.0f blocks away)",
+                            kind, (int) loc[0], (int) loc[1], (int) loc[2], dist));
                 }
             }
             case "seed" -> out.add("Seed: " + world.seed());
@@ -3264,9 +4911,9 @@ public final class Game {
         return out;
     }
 
-    private static byte findBlock(String name) {
+    private static int findBlock(String name) {
         String q = name.replace('_', ' ').toUpperCase();
-        // int loop: Block.COUNT (239) exceeds Byte.MAX_VALUE, so a byte loop
+        // W1: registry-driven loop to Block.HIGHEST (ids beyond 255 included)
         // counter wraps 127 -> -128 and never terminates (the --held freeze).
         for (int i = 0; i < Block.COUNT; i++) {
             if (Block.by((byte) i).name.toUpperCase().equals(q)) return (byte) i;
@@ -3274,7 +4921,7 @@ public final class Game {
         for (int i = 0; i < Block.COUNT; i++) {
             if (Block.by((byte) i).name.toUpperCase().contains(q)) return (byte) i;
         }
-        byte it = Items.findByName(q);
+        int it = Items.findByName(q);
         // item ids (160..255) wrap negative as signed bytes - only 0 is unknown
         if (it != 0) return it;
         try {
@@ -3368,7 +5015,7 @@ public final class Game {
             if (g != null) g.rp.feed(x, y, z, yaw, pitch);
         }
 
-        public boolean onBlockSet(long clientId, int x, int y, int z, byte id) {
+        public boolean onBlockSet(long clientId, int x, int y, int z, int id) {
             return world.setBlock(x, y, z, id);
         }
 
@@ -3378,16 +5025,55 @@ public final class Game {
             server.broadcastChat(name, msg);
         }
 
-        public void onMobHit(long mobId, long clientId) {
+        public void onMobHit(long mobId, long clientId, int damage) {
             for (Mob m : mobs) {
                 if (m.netId == mobId) {
                     GhostEntry g = ghosts.get(clientId);
                     double fx = g != null ? g.rp.x : player.x;
                     double fz = g != null ? g.rp.z : player.z;
-                    m.hurt(Items.attackDamage(inv.held().id), fx, fz);
+                    // A10: use the ATTACKER's damage sent with the packet -
+                    // the host's own held weapon used to be applied instead.
+                    m.hurt(Math.max(1, damage), fx, fz);
                     return;
                 }
             }
+        }
+
+        /** A7: serve one client's container snapshot request. */
+        public void onContainerReq(long clientId, int x, int y, int z, int kind) {
+            for (RemoteClient rc : server.clients()) {
+                if (rc.id != clientId) continue;
+                if (kind == 2) {
+                    World.FurnaceState f = world.furnaceAt(x, y, z);
+                    rc.sendContainer(x, y, z, 2,
+                            new ItemStack[] {f.input, f.fuel, f.output},
+                            f.burnSeconds, f.burnMax, f.cookSeconds);
+                } else {
+                    rc.sendContainer(x, y, z, 1, world.chestAt(x, y, z), 0, 0, 0);
+                }
+            }
+        }
+
+        /** A7: apply a client's slot edit to the authoritative containers. */
+        public boolean onContainerSet(long clientId, int x, int y, int z, int kind,
+                                      int slot, int id, int count, int dmg) {
+            if (slot < 0) return false;
+            ItemStack s = (id == Block.AIR || count <= 0)
+                    ? ItemStack.EMPTY : new ItemStack(id, count, dmg);
+            if (kind == 2) {
+                if (slot > 2) return false;
+                World.FurnaceState f = world.furnaceAt(x, y, z);
+                switch (slot) {
+                    case 0 -> f.input = s;
+                    case 1 -> f.fuel = s;
+                    default -> f.output = s;
+                }
+                return true;
+            }
+            ItemStack[] slots = world.chestAt(x, y, z);
+            if (slot >= slots.length) return false;
+            slots[slot] = s;
+            return true;
         }
 
         public void onRespawn(long clientId) {
@@ -3430,11 +5116,11 @@ public final class Game {
             toast("Connected to server");
         }
 
-        public void onChunk(int cx, int cz, byte[] blocks) {
+        public void onChunk(int cx, int cz, short[] blocks) {
             world.applyNetworkChunk(cx, cz, blocks);
         }
 
-        public void onBlockSet(int x, int y, int z, byte id) {
+        public void onBlockSet(int x, int y, int z, int id) {
             world.setBlock(x, y, z, id);
         }
 
@@ -3447,8 +5133,10 @@ public final class Game {
         }
 
         public void onPlayers(List<NetClient.PlayerState> players) {
+            java.util.HashSet<Long> seen = new java.util.HashSet<>();
             for (NetClient.PlayerState ps : players) {
                 if (ps.id() == myNetId) continue;
+                seen.add(ps.id());
                 GhostEntry g = ghosts.get(ps.id());
                 if (g == null) {
                     g = new GhostEntry(new RemotePlayer(ps.id(), ps.name()));
@@ -3456,6 +5144,9 @@ public final class Game {
                 }
                 g.rp.feed(ps.x(), ps.y(), ps.z(), ps.yaw(), ps.pitch());
             }
+            // A9: players that left the server stayed on screen forever -
+            // prune every ghost that is no longer in the snapshot.
+            ghosts.keySet().removeIf(id -> !seen.contains(id));
         }
 
         public void onMobs(List<NetClient.MobSnapshot> mobsSnap) {
@@ -3488,6 +5179,26 @@ public final class Game {
             disconnectClient("Kicked: " + reason);
         }
 
+        /** A7: the host pushed real container contents; write them locally. */
+        public void onContainer(int x, int y, int z, int kind,
+                                ItemStack[] slots, float burn, float burnMax, float cook) {
+            if (kind == 2) {
+                World.FurnaceState f = world.furnaceAt(x, y, z);
+                f.input = slots[0];
+                f.fuel = slots[1];
+                f.output = slots[2];
+                f.burnSeconds = burn;
+                f.burnMax = burnMax;
+                f.cookSeconds = cook;
+            } else {
+                long key = World.packPos(x, y, z);
+                world.chests.put(key, slots);
+                if (containerType == CONTAINER_CHEST && containerPos == key) {
+                    openChest = slots;   // keep the open UI on the fresh array
+                }
+            }
+        }
+
         public void onDisconnected(String reason) {
             disconnectClient("Disconnected: " + reason);
         }
@@ -3506,10 +5217,13 @@ public final class Game {
 
     public void update(double dt) {
         simSeconds += dt;
+        if (worldActive && mode == Mode.PLAY) {
+            com.mineclone.data.Stats.tickPlay((long) (dt * 1000));
+        }
         // advancement/toast engine: ticks even while menus are open so the
         // vanilla-style pop-ups finish their slide before play resumes
         VanillaData.tickToasts(dt);
-        boolean menuMode = mode == Mode.TITLE || mode == Mode.CREATE
+        boolean menuMode = mode == Mode.TITLE || mode == Mode.WORLDS || mode == Mode.CREATE
                 || mode == Mode.MULTIPLAYER || mode == Mode.OPTIONS || mode == Mode.KEYS;
         if (menuMode && server == null && client == null) {
             // Title-menu panorama: the real world renders behind the menu
@@ -3522,16 +5236,36 @@ public final class Game {
             }
             return;
         }
-        boolean frozen = (menuMode || mode == Mode.PAUSE) && server == null && client == null;
-        if (frozen) return;
+        boolean frozen = (menuMode || mode == Mode.PAUSE
+                || mode == Mode.ADVANCEMENTS || mode == Mode.STATISTICS)
+                && server == null && client == null;
+        if (frozen) {
+            // paused / in menus: simulation stops, and Stats.playMs mirrors
+            // vanilla by not counting menu time
+            return;
+        }
 
         // network pumps (always, in every mode except frozen)
-        if (server != null) server.pump();
+        if (server != null) server.pump(dt);
         if (client != null) client.pump();
+        // A7: while a furnace UI is open on a client, refresh its smelting
+        // state twice a second from the authoritative host.
+        if (client != null && openFurnace != null) {
+            containerSyncTimer -= dt;
+            if (containerSyncTimer <= 0) {
+                containerSyncTimer = 0.5;
+                client.sendContainerReq(unpackX(containerPos),
+                        unpackY(containerPos), unpackZ(containerPos), 2);
+            }
+        }
 
         // the computer's inner game keeps running while its screen is open
         if (mode == Mode.COMPUTER && openComputer != null) {
             openComputer.update((float) dt);
+        }
+        // 26.2: brewing progresses ONLY while the brewing screen is open
+        if (mode == Mode.INV && containerType == CONTAINER_BREWING) {
+            tickBrewing((float) dt);
         }
 
         float sb = skyBrightness();
@@ -3544,6 +5278,7 @@ public final class Game {
             }
             boolean wasGround = player.onGround;
             double preVy = player.vy;
+            player.speedMultiplier = vitals.effectSpeed;   // Speed potion (26.2)
             player.update(world, dt);
             // landing camera dip: a short downward spring after a hard fall
             if (!wasGround && player.onGround && preVy < -7.0) {
@@ -3565,6 +5300,8 @@ public final class Game {
             updateVitals((float) dt);
         }
         if (hurtFlash > 0) hurtFlash -= dt;
+        if (recipeBookFlash > 0) recipeBookFlash -= dt;
+        if (bookCraftRefresh > 0) bookCraftRefresh -= dt;
 
         // ---- eating (hold right-click on food) ----
         if (eating) updateEating((float) dt);
@@ -3574,7 +5311,7 @@ public final class Game {
         else bowDraw = -1f;
 
         // ---- held-item equip dip (fires whenever the held id changes) ----
-        byte heldNow = heldBlockId();
+        int heldNow = heldBlockId();
         if (heldNow != lastHeldId) {
             lastHeldId = heldNow;
             equipProgress = 0f;
@@ -3607,6 +5344,7 @@ public final class Game {
             actionCooldown -= dt;
             if (rightHeld && actionCooldown <= 0
                     && !eating
+                    && ridingCart == null && ridingMob == null && ridingBoat == null
                     && (inv.held().isEmpty() || !Block.isFood(inv.held().id))
                     && (inv.held().isEmpty()
                         || Items.toolType(inv.held().id) != Items.ToolType.BOW)) {
@@ -3631,11 +5369,34 @@ public final class Game {
         // ---- scheduled block ticks (fluids, falling sand, support checks) ----
         world.processTicks(256);
 
+        // ---- R3-A: publish the day phase + player focus, then drain the
+        //      pending spawns (mobs/boats/drops queued by MobSpawns) --------
+        MobSpawns.dayPhase = (dayTime / Config.DAY_LENGTH + Config.DAY_START) % 1.0;
+        MobSpawns.focusX = player.x;
+        MobSpawns.focusY = player.y;
+        MobSpawns.focusZ = player.z;
+        if (client == null) {
+            mobs.addAll(MobSpawns.drainPendingSpawns());
+            for (ItemEntity d : com.mineclone.entity.Boat.PENDING_DROPS) items.add(d);
+            com.mineclone.entity.Boat.PENDING_DROPS.clear();
+            for (ItemEntity d : com.mineclone.entity.Minecart.PENDING_DROPS) items.add(d);
+            com.mineclone.entity.Minecart.PENDING_DROPS.clear();
+        }
+
         // ---- furnaces + XP orbs + breeding ----
-        if (client == null && server == null) {
+        // A7: run whenever we are NOT a pure client - a LAN host used to
+        // leave furnaces/orbs/breeding completely frozen.
+        if (client == null) {
             updateFurnaces(dt);
             updateOrbs(dt);
             updateBreeding();
+            updateMinecarts(dt);   // 26.2: cart physics (A3) + riding follow
+            // R3-B: ONE per-frame item-systems entry (elytra glide physics,
+            // crossbow charge, shield timing, campfire cooking, tridents,
+            // fishing bobbers, firework rockets + FX drain)
+            ItemBehavior.tickAll(world, player, vitals, inv, armor, mobs, items,
+                    sound, particles, rightHeld, dt);
+            ItemBehavior.consumeEntitySounds(sound);
         }
 
         // ---- entities ----
@@ -3716,6 +5477,8 @@ public final class Game {
         Vitals.Damage ev = vitals.tick(dt, gameMode.hungerEnabled,
                 !gameMode.immuneToDamage, sprinting, player.inWater || player.inLava,
                 headInWater, hungerScale, difficulty.starveFloor, difficulty.peaceful);
+        // 26.2: potion timers (regen heals, night vision signal, multipliers)
+        vitals.tickEffects(dt);
         switch (ev) {
             case DROWNED -> {
                 hurtFlash = 0.3f;
@@ -3743,18 +5506,24 @@ public final class Game {
         }
 
         // ---- lava: contact damage + burning after leaving (spec section 4) ---
+        // Fire Resistance potion gates all fire/lava damage (26.2)
+        boolean fireImmune = vitals.effectFireLeft > 0;
         if (player.inLava) {
-            lavaTimer -= dt;
-            if (lavaTimer <= 0) {
-                lavaTimer = 0.5f;
-                damagePlayer(Config.LAVA_DAMAGE, false);
-                lavaFlash = 0.45f;
-            }
             burnTime = (float) Config.LAVA_BURN_SECONDS;
+            if (!fireImmune) {
+                lavaTimer -= dt;
+                if (lavaTimer <= 0) {
+                    lavaTimer = 0.5f;
+                    damagePlayer(Config.LAVA_DAMAGE, false);
+                    lavaFlash = 0.45f;
+                }
+            } else {
+                lavaTimer = 0.5f;   // immune: keep the timer primed, no damage
+            }
         } else if (burnTime > 0) {
             burnTime -= dt;
             burnTick -= dt;
-            if (burnTick <= 0) {
+            if (!fireImmune && burnTick <= 0) {
                 burnTick = 1f;
                 damagePlayer(Config.BURN_DAMAGE, false);
                 lavaFlash = Math.max(lavaFlash, 0.22f);
@@ -3784,7 +5553,7 @@ public final class Game {
 
     /** True when the player's box (slightly expanded) touches a block of the
      *  given type - used for cactus adjacency damage. */
-    private boolean touchingBlockType(byte id) {
+    private boolean touchingBlockType(int id) {
         final double pad = 0.08;
         int x0 = (int) Math.floor(player.x - Player.HALF_W - pad);
         int x1 = (int) Math.floor(player.x + Player.HALF_W + pad);
@@ -3857,7 +5626,7 @@ public final class Game {
             int ix = (int) Math.floor(ex + look[0] * d);
             int iy = (int) Math.floor(ey + look[1] * d);
             int iz = (int) Math.floor(ez + look[2] * d);
-            byte b = world.getBlock(ix, iy, iz);
+            int b = world.getBlock(ix, iy, iz);
             if (b != Block.AIR && Block.by(b).solid) {
                 bx = ix; by = iy; bz = iz;
                 break;
@@ -3928,7 +5697,7 @@ public final class Game {
                 double stride = player.intent.sprint ? 1.9 : 2.3;
                 if (stepDist >= stride) {
                     stepDist = 0;
-                    byte under = world.getBlock((int) Math.floor(player.x),
+                    int under = world.getBlock((int) Math.floor(player.x),
                             (int) Math.floor(player.y - 0.4), (int) Math.floor(player.z));
                     if (under != Block.AIR) {
                         String mat = Block.stepMat(under);
@@ -4016,20 +5785,24 @@ public final class Game {
         int pcx = Math.floorDiv((int) Math.floor(cx), Chunk.SIZE);
         int pcz = Math.floorDiv((int) Math.floor(cz), Chunk.SIZE);
         if (client == null) {
-            world.submitMissing(pcx, pcz, rd() + Config.GEN_MARGIN,
+            world.submitMissing(pcx, pcz, effRd() + Config.GEN_MARGIN,
                     Config.GEN_BUDGET_PER_FRAME);
         }
-        world.applyCompleted(pcx, pcz, rd() + Config.GEN_MARGIN + 1,
+        world.applyCompleted(pcx, pcz, effRd() + Config.GEN_MARGIN + 1,
                 Config.GEN_BUDGET_PER_FRAME);
         // Relighting and re-meshing run on the worker pool now (a 356-high
         // flood fill or greedy remesh costs several ms - doing them on the
         // render thread was the stutter during chunk streaming). The main
         // thread only submits jobs and uploads finished meshes to the GPU.
-        world.submitLighting(pcx, pcz, rd() + 2, Config.LIGHT_BUDGET_PER_FRAME);
-        world.submitRemesh(pcx, pcz, rd(), Config.MESH_BUDGET_PER_FRAME);
+        world.submitLighting(pcx, pcz, effRd() + 2, Config.LIGHT_BUDGET_PER_FRAME);
+        world.submitRemesh(pcx, pcz, effRd(), Config.MESH_BUDGET_PER_FRAME);
         world.applyMeshed(Config.MESH_BUDGET_PER_FRAME);
-        for (Chunk c : world.unloadFar(pcx, pcz, rd() + 3)) {
+        for (Chunk c : world.unloadFar(pcx, pcz, effRd() + 3)) {
             worldRenderer.deleteMesh(World.key(c.cx, c.cz));
+            // A8: tell the server we dropped this chunk - when we come back,
+            // it must send a fresh copy (the old "sentChunks" memory made us
+            // walk home through invisible walls of unloaded stone).
+            if (client != null) client.sendChunkReq(c.cx, c.cz);
         }
     }
 
@@ -4066,18 +5839,29 @@ public final class Game {
         int i = 0;
         for (int id = 1; id < Block.COUNT; id++) {
             if (id == Block.WATER) continue;
-            if (Block.by((byte) id) == null) continue;
-            world.setBlock(px + 12 + i, gy, pz - 6, (byte) id);
-            world.setBlock(px + 12 + i, gy + 1, pz - 6, (byte) id);
+            if (!Block.registered(id)) continue;
+            world.setBlock(px + 12 + i, gy, pz - 6, id);
+            world.setBlock(px + 12 + i, gy + 1, pz - 6, id);
             i++;
+        }
+        // R3 extended-range row (ids >= COUNT live in the EXT map): campfire,
+        // hopper, wool colors, crops, hive, shulker, command block, decor...
+        i = 0;   // fresh row: the 0..255 wave already consumed the platform X
+        for (int id = Block.COUNT; id <= Block.HIGHEST; id++) {
+            if (id == Block.WATER) continue;
+            if (!Block.registered(id)) continue;
+            world.setBlock(px + 12 + i, gy, pz - 6, id);
+            world.setBlock(px + 12 + i, gy + 1, pz - 6, id);
+            i++;
+            if (px + 12 + i > px + 25) break;
         }
         // same row mirrored on the south side for the opposite viewing angle
         i = 0;
         for (int id = Block.COUNT - 1; id >= 1; id--) {
             if (id == Block.WATER) continue;
-            if (Block.by((byte) id) == null) continue;
-            world.setBlock(px + 12 + i, gy, pz + 6, (byte) id);
-            world.setBlock(px + 12 + i, gy + 1, pz + 6, (byte) id);
+            if (!Block.registered(id)) continue;
+            world.setBlock(px + 12 + i, gy, pz + 6, id);
+            world.setBlock(px + 12 + i, gy + 1, pz + 6, id);
             i++;
             if (px + 12 + i > px + 25) break;
         }
@@ -4138,7 +5922,9 @@ public final class Game {
         public double getZ() { return player.z; }
         public void acceptAttack(Mob attacker) {
             int dmg = attacker.type == Mob.Type.SPIDER ? 2 : Config.ZOMBIE_DAMAGE;
-            damagePlayer(Math.max(1, Math.round(dmg * difficulty.mobDamageMul)), true);
+            // R3-B: the shield can block mob melee (directional variant)
+            damagePlayerFrom(Math.max(1, Math.round(dmg * difficulty.mobDamageMul)),
+                    true, attacker.x, attacker.z);
         }
     };
 
@@ -4324,13 +6110,13 @@ public final class Game {
                             + (bz + 0.5 - ez) * (bz + 0.5 - ez));
                     // rough edge: blocks near the rim explode only sometimes
                     if (d > R * (0.75 + 0.25 * rng.nextDouble())) continue;
-                    byte b = world.getBlock(bx, by, bz);
+                    int b = world.getBlock(bx, by, bz);
                     if (b == Block.AIR || b == Block.BEDROCK || b == Block.OBSIDIAN
                             || Block.isWater(b) || Block.isLava(b)) continue;
                     if (world.setBlock(bx, by, bz, Block.AIR)) {
                         destroyed++;
                         // some of the rubble survives as dropped items
-                        byte drop = Block.dropOf(b);
+                        int drop = Block.dropOf(b);
                         if (drop != Block.AIR && rng.nextDouble() < 0.3
                                 && server == null && client == null) {
                             items.add(new ItemEntity(drop, 1, bx + 0.5, by + 0.3, bz + 0.5));
@@ -4381,6 +6167,12 @@ public final class Game {
             case PIG, SHEEP, COW, CHICKEN -> 1 + rngNext(3);
             case WOLF -> 3;
             case VILLAGER -> 0;
+            // R3-A appended types
+            case HORSE, CAMEL, LLAMA, CAT -> 1 + rngNext(3);
+            case BEE, DOLPHIN, AXOLOTL, SNOW_GOLEM -> 2;
+            case IRON_GOLEM -> 10;
+            case PILLAGER -> 5;
+            case WITHER -> 100;   // boss XP (skeleton path x20)
         };
     }
 
@@ -4399,11 +6191,11 @@ public final class Game {
 
         int h = -1;
         for (int y = Chunk.HEIGHT - 2; y >= 1; y--) {
-            byte b = world.getBlock(x, y, z);
+            int b = world.getBlock(x, y, z);
             if (b != Block.AIR && b != Block.LEAVES) { h = y; break; }
         }
         if (h < 0 || h + 2 >= Chunk.HEIGHT) return;
-        byte ground = world.getBlock(x, h, z);
+        int ground = world.getBlock(x, h, z);
         if (ground == Block.WATER) return;
         int sy = h + 1;
         if (world.getBlock(x, sy, z) != Block.AIR) return;
@@ -4444,9 +6236,14 @@ public final class Game {
                     || target.block == Block.CRAFT_TABLE || target.block == Block.CHEST
                     || target.block == Block.FURNACE || target.block == Block.FURNACE_LIT
                     || Block.isDoor(target.block) || Block.isBedPart(target.block));
+        // R3-B: spectral / poison arrows are also valid bow ammo
+        boolean hasAmmo = gameMode.unlimitedPlacement
+                || inv.countOf(Items.ARROW) > 0
+                || inv.countOf(Items.SPECTRAL_ARROW) > 0
+                || inv.countOf(Items.POISON_ARROW) > 0;
         boolean wantDraw = qaHoldBow || (input.mouseRight && !eating && !interactTarget
                 && !held.isEmpty() && Items.toolType(held.id) == Items.ToolType.BOW
-                && (gameMode.unlimitedPlacement || inv.countOf(Items.ARROW) > 0));
+                && hasAmmo);
         if (wantDraw) {
             if (bowDraw < 0) bowDraw = 0;
             bowDraw = Math.min(1.2f, bowDraw + dt);
@@ -4461,20 +6258,26 @@ public final class Game {
     private void shootArrow(float charge) {
         double[] dir = player.lookDir();
         double speed = 14.0 + 40.0 * charge;
+        // R3-B: the first ammo family present picks the arrow variant
+        // (plain 0, spectral 1, poison 2 via ItemBehavior.arrowVariantOf)
+        int ammoId = Items.ARROW;
+        if (inv.countOf(Items.SPECTRAL_ARROW) > 0) ammoId = Items.SPECTRAL_ARROW;
+        else if (inv.countOf(Items.POISON_ARROW) > 0) ammoId = Items.POISON_ARROW;
         arrows.add(new ArrowEntity(
                 player.eyeX() + dir[0] * 0.35,
                 player.eyeY() - 0.08 + dir[1] * 0.35,
                 player.eyeZ() + dir[2] * 0.35,
                 dir[0] * speed, dir[1] * speed, dir[2] * speed,
-                4 + Math.round(charge * 4)));
-        if (!gameMode.unlimitedPlacement) consumeOne(Items.ARROW);
+                4 + Math.round(charge * 4),
+                ItemBehavior.arrowVariantOf(ammoId)));
+        if (!gameMode.unlimitedPlacement) consumeOne(ammoId);
         anim.triggerSwing();               // release animation
         sound.playSelf(SoundManager.Channel.PLAYERS, "bow_shoot", 0.8f);
         Events.fire(Events.Type.ARROW_SHOT, String.valueOf(arrows.size()));
     }
 
     /** Removes one item of the given id from anywhere in the inventory. */
-    private void consumeOne(byte id) {
+    private void consumeOne(int id) {
         for (int i = 0; i < inv.slots.length; i++) {
             ItemStack s = inv.slots[i];
             if (!s.isEmpty() && s.id == id) {
@@ -4505,6 +6308,20 @@ public final class Game {
                     break;
                 }
             }
+            // A4: skeleton arrows also hit the PLAYER - the old loop tested
+            // mobs only, so skeletons fired harmless ghost arrows through you.
+            if (!a.dead && !a.stuck && client == null && vitals.hp > 0) {
+                double px = player.x - a.x;
+                double py = (player.y + Player.HEIGHT * 0.5) - a.y;
+                double pz = player.z - a.z;
+                double r = 0.45 + 0.25;
+                if (px * px + py * py + pz * pz < r * r) {
+                    a.dead = true;
+                    // R3-B: the shield can block incoming arrows
+                    damagePlayerFrom(a.damage, true, a.x, a.z);
+                    sound.playSelf(SoundManager.Channel.PLAYERS, "arrow_hit", 0.8f);
+                }
+            }
         }
         arrows.removeIf(a -> a.dead);
     }
@@ -4514,6 +6331,13 @@ public final class Game {
         while (it.hasNext()) {
             ItemEntity e = it.next();
             e.update(world, dt);
+            // despawned entities must leave the list (ItemEntity.update only
+            // sets `dead`; without the purge expired drops linger forever as
+            // ghost cubes that still magnet towards the player)
+            if (e.dead) {
+                it.remove();
+                continue;
+            }
             double dx = player.x - e.x;
             double dy = (player.y + 0.6) - e.y;
             double dz = player.z - e.z;
@@ -4551,7 +6375,7 @@ public final class Game {
     }
 
     /** Drop items that don't fit the inventory (inventory full, closing UI...). */
-    private void spawnItemStackDrop(byte id, int count) {
+    private void spawnItemStackDrop(int id, int count) {
         items.add(new ItemEntity(id, count, player.x, player.y + 1.0, player.z));
     }
 
@@ -4607,14 +6431,28 @@ public final class Game {
         int guiScale = Options.get().appliedScale(fbw, fbh);
 
         // ---- full-screen menus over the live 3D panorama ----
-        if (mode == Mode.TITLE || mode == Mode.CREATE || mode == Mode.MULTIPLAYER
-                || mode == Mode.OPTIONS || mode == Mode.KEYS) {
+        if (mode == Mode.TITLE || mode == Mode.WORLDS || mode == Mode.CREATE
+                || mode == Mode.MULTIPLAYER || mode == Mode.OPTIONS || mode == Mode.KEYS) {
             renderPanorama(fbw, fbh);
             ui.begin(fbw, fbh, guiScale);
             int gw = ui.guiW(), gh = ui.guiH();
-            ui.quad(0, 0, gw, gh, 0, 0, 0, 0.40f);   // classic darkened panorama
+            // vanilla menu backgrounds: the title stretches the in-world menu
+            // background tile over the panorama (~25% darken); the sub screens
+            // use the darker menu_background tile. Both are uniform alpha
+            // tiles in the vanilla assets.
+            int overlay = mode == Mode.TITLE
+                    ? McAssets.inworldMenuOverlay() : McAssets.menuBackground();
+            if (overlay > 0) {
+                ui.drawRawUV(overlay, 0, 0, gw, gh, 0, 0, 1, 1, 1f);
+            } else {
+                ui.quad(0, 0, gw, gh, 0, 0, 0, 0.25f);   // tile fallback
+            }
             ui.flush();
+            lastGuiW = gw;   // R3-D: input routing shares the menu viewport
+            lastGuiH = gh;
             drawMenuScreen(gw, gh);
+            // R3-D: the skin picker draws over any menu screen (modal)
+            HudOverlay.render(this, ui, gw, gh);
             // E6 fix: toasts also render on menu screens - the create screen
             // used to silently ignore "Enter a World Name first" / "Load
             // failed" (toasts were only drawn inside the gameplay HUD), so a
@@ -4736,7 +6574,7 @@ public final class Game {
         worldRenderer.bindAtlasTexture(atlas.textureId());
         worldRenderer.render(world, frustum, pv,
                 camX, camY, camZ,
-                skyBright, useFogR, useFogG, useFogB, useFogStart, useFogEnd, rd());
+                skyBright, useFogR, useFogG, useFogB, useFogStart, useFogEnd, effRd());
 
         renderEntities(pv, camX, camY, camZ);
 
@@ -4771,7 +6609,7 @@ public final class Game {
                     || mode == Mode.INV || mode == Mode.CHAT)) {
             GL11.glClear(GL11.GL_DEPTH_BUFFER_BIT);
             float handBright = mobBrightness(eyeX, eyeY, eyeZ, 1.5, skyBrightness());
-            byte heldNow = heldBlockId();
+            int heldNow = heldBlockId();
             float eatP = eating ? Math.min(1f, eatTimer / 1.4f) : -1f;
             float bowP = bowDraw >= 0 ? Math.min(1f, bowDraw / 1.0f) : -1f;
             int heldTile = -1;
@@ -4798,9 +6636,9 @@ public final class Game {
     private long lastRenderNanos = 0;
 
     /** The block id currently held in the selected hotbar slot (-1 = hand). */
-    private byte heldBlockId() {
+    private int heldBlockId() {
         ItemStack s = inv.hotbar(inv.selected);
-        return s.isEmpty() ? (byte) -1 : s.id;
+        return s.isEmpty() ? -1 : s.id;
     }
 
     /** Marches from the eye toward the desired camera; stops at solid blocks. */
@@ -4861,7 +6699,7 @@ public final class Game {
         worldRenderer.bindAtlasTexture(atlas.textureId());
         worldRenderer.render(world, frustum, pv,
                 panoCenter[0], panoEyeY, panoCenter[2],
-                skyBright, fogR, fogG, fogB, fogStart, fogEnd, rd());
+                skyBright, fogR, fogG, fogB, fogStart, fogEnd, effRd());
     }
 
     private void renderEntities(Matrix4f pvMatrix, double camX, double camY, double camZ) {
@@ -5048,6 +6886,9 @@ public final class Game {
         }
 
         if (type == Mob.Type.PIG) {
+            if (mobRenderer.drawPig(pvm, m, x, y, z, yaw, bright, flash, swing, amt)) {
+                mobRenderer.setRoll(0f); mobRenderer.setFlashColor(1f, 0.15f, 0.1f); return;
+            }
             // body + head (painted face) + snout plate with nostrils
             mobRenderer.drawBox(pvm, x, y, z, yaw, 0, 0.55f, 0.05f, 0.7, 0.6, 0.9,
                     all(TextureAtlas.T_MOB_PIG_BODY), bright, flash);
@@ -5066,6 +6907,9 @@ public final class Game {
             mobRenderer.drawLimb(pvm, x, y, z, yaw, 0.2f, 0.35f, -0.28f,
                     0.16, 0.35, 0.16, sw, all(TextureAtlas.T_MOB_PIG_LEG), bright, flash);
         } else if (type == Mob.Type.SHEEP) {
+            if (mobRenderer.drawSheep(pvm, m, x, y, z, yaw, bright, flash, swing, amt)) {
+                mobRenderer.setRoll(0f); mobRenderer.setFlashColor(1f, 0.15f, 0.1f); return;
+            }
             // woolly body, wool cap head with the tan painted face
             mobRenderer.drawBox(pvm, x, y, z, yaw, 0, 0.62f, 0.10f, 0.7, 0.65, 0.85,
                     all(TextureAtlas.T_MOB_SHEEP_WOOL), bright, flash);
@@ -5082,6 +6926,9 @@ public final class Game {
             mobRenderer.drawLimb(pvm, x, y, z, yaw, 0.2f, 0.6f, -0.30f,
                     0.15, 0.6, 0.15, sw, all(TextureAtlas.T_MOB_SHEEP_LEG), bright, flash);
         } else if (type == Mob.Type.CREEPER) {
+            if (mobRenderer.drawCreeper(pvm, m, x, y, z, yaw, bright, flash, swing, amt)) {
+                mobRenderer.setRoll(0f); mobRenderer.setFlashColor(1f, 0.15f, 0.1f); return;
+            }
             // four stub legs (diagonal pairs swing opposite)
             float sw = (float) Math.sin(swing) * 0.55f * amt;
             mobRenderer.drawLimb(pvm, x, y, z, yaw, -0.15f, 0.42f, 0.13f,
@@ -5098,6 +6945,9 @@ public final class Game {
             mobRenderer.drawBox(pvm, x, y, z, yaw, 0, 1.42f, 0, 0.5, 0.5, 0.5,
                     face(TextureAtlas.T_MOB_CREEPER, TextureAtlas.T_MOB_CREEPER_FACE), bright, flash);
         } else if (type == Mob.Type.COW) {
+            if (mobRenderer.drawCow(pvm, m, x, y, z, yaw, bright, flash, swing, amt)) {
+                mobRenderer.setRoll(0f); mobRenderer.setFlashColor(1f, 0.15f, 0.1f); return;
+            }
             // dark hide with painted white patches
             mobRenderer.drawBox(pvm, x, y, z, yaw, 0, 0.72f, 0.08f, 0.72, 0.62, 1.0,
                     all(TextureAtlas.T_MOB_COW_HIDE), bright, flash);
@@ -5116,6 +6966,9 @@ public final class Game {
             mobRenderer.drawLimb(pvm, x, y, z, yaw, 0.22f, 0.42f, -0.30f,
                     0.18, 0.42, 0.18, sw, all(TextureAtlas.T_MOB_COW_LEG), bright, flash);
         } else if (type == Mob.Type.CHICKEN) {
+            if (mobRenderer.drawChicken(pvm, m, x, y, z, yaw, bright, flash, swing, amt)) {
+                mobRenderer.setRoll(0f); mobRenderer.setFlashColor(1f, 0.15f, 0.1f); return;
+            }
             // feathered body + wings + head with beak and comb
             mobRenderer.drawBox(pvm, x, y, z, yaw, 0, 0.42f, 0.02f, 0.4, 0.42, 0.52,
                     all(TextureAtlas.T_MOB_CHICK_BODY), bright, flash);
@@ -5135,6 +6988,9 @@ public final class Game {
             mobRenderer.drawLimb(pvm, x, y, z, yaw, 0.09f, 0.22f, 0.02f,
                     0.06, 0.22, 0.06, -sw, all(TextureAtlas.T_MOB_CHICK_LEG), bright, flash);
         } else if (type == Mob.Type.SKELETON) {
+            if (mobRenderer.drawSkeleton(pvm, m, x, y, z, yaw, bright, flash, swing, amt)) {
+                mobRenderer.setRoll(0f); mobRenderer.setFlashColor(1f, 0.15f, 0.1f); return;
+            }
             // bone limbs + ribcage body + skull
             float sw = (float) Math.sin(swing) * 0.8f * amt;
             mobRenderer.drawLimb(pvm, x, y, z, yaw, -0.11f, 0.75f, 0f,
@@ -5152,6 +7008,9 @@ public final class Game {
             mobRenderer.drawBox(pvm, x, y, z, yaw, 0, 1.62f, 0, 0.46, 0.46, 0.46,
                     face(TextureAtlas.T_MOB_SKULL_HEAD, TextureAtlas.T_MOB_SKULL_FACE), bright, flash);
         } else if (type == Mob.Type.SPIDER) {
+            if (mobRenderer.drawSpider(pvm, m, x, y, z, yaw, bright, flash, swing, amt)) {
+                mobRenderer.setRoll(0f); mobRenderer.setFlashColor(1f, 0.15f, 0.1f); return;
+            }
             // furry abdomen + head with glowing painted red eyes
             mobRenderer.drawBox(pvm, x, y, z, yaw, 0, 0.5f, 0.32f, 0.8, 0.55, 0.7,
                     all(TextureAtlas.T_MOB_SPIDER_FUR), bright, flash);
@@ -5168,6 +7027,9 @@ public final class Game {
                         0.09, 0.45, 0.09, -a - 0.5f, all(TextureAtlas.T_MOB_SPIDER_FUR), bright, flash);
             }
         } else if (type == Mob.Type.WOLF) {
+            if (mobRenderer.drawWolf(pvm, m, x, y, z, yaw, bright, flash, swing, amt)) {
+                mobRenderer.setRoll(0f); mobRenderer.setFlashColor(1f, 0.15f, 0.1f); return;
+            }
             // grey fur body + head, dark muzzle, tail and paws
             mobRenderer.drawBox(pvm, x, y, z, yaw, 0, 0.5f, 0.08f, 0.45, 0.42, 0.75,
                     all(TextureAtlas.T_MOB_WOLF_FUR), bright, flash);
@@ -5192,6 +7054,9 @@ public final class Game {
             mobRenderer.drawLimb(pvm, x, y, z, yaw, 0.16f, 0.32f, -0.24f,
                     0.13, 0.32, 0.13, sw, all(TextureAtlas.T_MOB_WOLF_DARK), bright, flash);
         } else if (type == Mob.Type.VILLAGER) {
+            if (mobRenderer.drawVillager(pvm, m, x, y, z, yaw, bright, flash, swing, amt)) {
+                mobRenderer.setRoll(0f); mobRenderer.setFlashColor(1f, 0.15f, 0.1f); return;
+            }
             // brown robe with crossed arms + big-nosed painted face
             mobRenderer.drawBox(pvm, x, y, z, yaw, 0, 1.0f, 0, 0.55, 1.0, 0.36,
                     all(TextureAtlas.T_MOB_VILLAGER_ROBE), bright, flash);
@@ -5201,7 +7066,15 @@ public final class Game {
                     face(TextureAtlas.T_MOB_VILLAGER_SKIN, TextureAtlas.T_MOB_VILLAGER_FACE), bright, flash);
             mobRenderer.drawBox(pvm, x, y, z, yaw, 0, 1.64f, -0.28f, 0.1, 0.18, 0.1,
                     all(TextureAtlas.T_MOB_VILLAGER_SKIN), bright, flash);  // nose
+        } else if (m != null && Mob.isR3(type)) {
+            // R3-A appended mobs: real vanilla entity sheets, drawn by MobRenderer
+            float r3Swing = (float) (m != null ? m.limbSwing : 0);
+            float r3Amt = (float) (m != null ? m.limbSwingAmt : 0);
+            mobRenderer.drawR3Mob(pvm, m, x, y, z, yaw, bright, flash, r3Swing, r3Amt);
         } else {
+            if (mobRenderer.drawZombie(pvm, m, x, y, z, yaw, bright, flash, swing, amt)) {
+                mobRenderer.setRoll(0f); mobRenderer.setFlashColor(1f, 0.15f, 0.1f); return;
+            }
             // zombie: green skin, torn teal shirt, indigo pants, arms out
             float sw = (float) Math.sin(swing) * 0.8f * amt;
             mobRenderer.drawLimb(pvm, x, y, z, yaw, -0.14f, 0.75f, 0f,
@@ -5247,7 +7120,17 @@ public final class Game {
             case SPIDER -> "spider";
             case WOLF -> "wolf";
             case VILLAGER -> "villager";
-            case CREEPER -> null;
+            // R3-A appended types (iron golem plays golem_damage itself)
+            case HORSE -> "horse";
+            case CAMEL -> "camel";
+            case LLAMA -> "llama";
+            case CAT -> "cat";
+            case BEE -> "bee";
+            case DOLPHIN -> "dolphin";
+            case AXOLOTL -> "axolotl";
+            case PILLAGER -> "pillager";
+            case WITHER -> "wither";
+            case IRON_GOLEM, SNOW_GOLEM, CREEPER -> null;
         };
     }
 
@@ -5343,7 +7226,7 @@ public final class Game {
         return c;
     }
 
-    private static float[] blockColor(byte id) {
+    private static float[] blockColor(int id) {
         int u = id & 0xFF;
         float[] c = u < BLOCK_COLORS.length ? BLOCK_COLORS[u] : null;
         return c != null ? c : BLOCK_COLORS[0];
@@ -5388,7 +7271,7 @@ public final class Game {
         fogR = lerp(horR * 0.96f, fogWetR, Math.min(1f, wet));
         fogG = lerp(horG * 0.96f, fogWetG, Math.min(1f, wet));
         fogB = lerp(horB * 0.96f, fogWetB, Math.min(1f, wet));
-        fogEnd = Math.max(40f, (rd() - 0.6f) * Chunk.SIZE);
+        fogEnd = Math.max(40f, (effRd() - 0.6f) * Chunk.SIZE);
         fogStart = fogEnd * lerp(0.55f, 0.30f, Math.min(1f, wet));
     }
 
@@ -5599,10 +7482,12 @@ public final class Game {
     }
 
     private void drawHud(int w, int h) {
+        lastGuiW = w;
+        lastGuiH = h;
         boolean generating = world.hasPendingGen(
                 Math.floorDiv((int) Math.floor(player.x), Chunk.SIZE),
                 Math.floorDiv((int) Math.floor(player.z), Chunk.SIZE),
-                rd());
+                effRd());
 
         // Underwater tint + animated murk (dive visuals layered over the fog)
         int eyeBlock = world.getBlock((int) Math.floor(player.eyeX()),
@@ -5646,7 +7531,7 @@ public final class Game {
         // Suffocation view: when the eye is inside an opaque solid block the
         // world would render see-through (backfaces are culled = x-ray).
         // Classic Minecraft just blacks the screen out - do the same.
-        if (Block.by((byte) eyeBlock).opaque) {
+        if (Block.by(eyeBlock).opaque) {
             ui.quad(0, 0, w, h, 0f, 0f, 0f, 0.88f);
             ui.flush();
         }
@@ -5710,17 +7595,19 @@ public final class Game {
         }
         ui.flush();
 
-        // items + counts
+        // items + counts (the number draws only when count > 1)
         for (int i = 0; i < 9; i++) {
             float sx = x0 + 1 + i * 20;
             ItemStack s = inv.hotbar(i);
             if (!s.isEmpty()) {
                 drawItemIcon(sx + 2, y0 + 2, 16, s.id);
                 drawDurabilityBar(sx + 4, y0 + 18, 13, s);
-                String cnt = String.valueOf(s.count);
-                float tw = ui.textWidth(cnt, 1.0f);
-                ui.text(sx + 17 - tw, y0 + 11, cnt, 1.0f, 0, 0, 0, 0.9f);
-                ui.text(sx + 18 - tw, y0 + 10, cnt, 1.0f, 1, 1, 1, 0.95f);
+                if (s.count > 1) {
+                    String cnt = String.valueOf(s.count);
+                    float tw = ui.textWidth(cnt, 1.0f);
+                    ui.text(sx + 17 - tw, y0 + 11, cnt, 1.0f, 0, 0, 0, 0.9f);
+                    ui.text(sx + 18 - tw, y0 + 10, cnt, 1.0f, 1, 1, 1, 0.95f);
+                }
             }
         }
         ui.flushTex();
@@ -5766,8 +7653,9 @@ public final class Game {
             String lvl = String.valueOf(vitals.level);
             float tw = ui.textWidth(lvl, 1.0f);
             float lx = x0 + hbW / 2f - tw / 2f;
-            ui.text(lx + 1, xpY - 7 + 1, lvl, 1.0f, 0, 0, 0, 0.9f);
-            ui.text(lx, xpY - 7, lvl, 1.0f, 0.55f, 1f, 0.35f, 1);
+            // vanilla XP level green 0x80FF20 with the classic shadow
+            ui.textShadowed(lx, xpY - 7, lvl, 1.0f,
+                    0x80 / 255f, 1f, 0x20 / 255f, 1);
             ui.flush();
         }
 
@@ -5841,6 +7729,9 @@ public final class Game {
             ui.flush();
         }
 
+        // ---- potion effect icons (top-right column, 26.2 brewing) ----
+        drawEffectIcons(w, h);
+
         // ---- lightning flash ----
         if (weather.flash > 0.01f) {
             ui.quad(0, 0, w, h, 1, 1, 1, weather.flash * 0.5f);
@@ -5860,6 +7751,11 @@ public final class Game {
 
         // Chat log
         drawChatLog(w, h, mode == Mode.CHAT);
+
+        // R3-B book GUI (paper overlay; input is routed in frameInputPlay)
+        if (openBookStack != null) {
+            drawBookScreen(w, h);
+        }
 
         if (Options.get().showFps() && !showDebug) {
             String fpsText = "FPS: " + fps;
@@ -5881,28 +7777,125 @@ public final class Game {
             ui.flush();
         }
 
-        // Pause overlay: classic dark menu
+        // Pause overlay: vanilla "Game Menu" over the darkened world
         if (mode == Mode.PAUSE) {
             ui.quad(0, 0, w, h, 0, 0, 0, 0.55f);
             ui.flush();
             menuHits.clear();
             nextMenuId = 1;
-            ui.textCentered(h / 2f - 88, "Game Menu", 2.0f, 0, 0, 0, 0.7f);
-            ui.textCentered(h / 2f - 89, "Game Menu", 2.0f, 1, 1, 1, 0.95f);
             float bw = 200, bh = 20, gap = 4;
-            float bx = (w - bw) / 2f, by = h / 2f - 48;
-            menuButton(ui, bx, by, bw, bh, "Back to Game", true);            // 1
-            menuButton(ui, bx, by + (bh + gap), bw, bh, "Options...", true); // 2
-            menuButton(ui, bx, by + 2 * (bh + gap), bw, bh, "Save World", true); // 3
-            menuButton(ui, bx, by + 3 * (bh + gap), bw, bh,
-                    "Save & Quit to Title", true);                            // 4
-            String info = server != null ? "LAN session on port " + server.port
-                    : client != null ? "Connected to server"
-                    : "WASD move  Space jump (2x = fly)  E inventory  T chat  F3 debug";
-            ui.textCentered(by + 4 * (bh + gap) + 10, info, 1.0f, 0.7f, 0.75f, 0.8f, 0.9f);
+            // vanilla GameScreen layout: rows start at height/4 + 48,
+            // title one row above the first button
+            float by = h / 4f + 48;
+            ui.textCenteredShadowed(by - 16, "Game Menu", 1.0f, 1, 1, 1, 1);
+            float bx = (w - bw) / 2f;
+            menuButton(ui, bx, by, bw, bh, "Back to Game", true);              // 1
+            menuButton(ui, bx, by + (bh + gap), 98, bh, "Advancements", true, 5);
+            menuButton(ui, bx + 102, by + (bh + gap), 98, bh, "Statistics", true, 6);
+            menuButton(ui, bx, by + 2 * (bh + gap), 98, bh, "Give Feedback", true, 7);
+            menuButton(ui, bx + 102, by + 2 * (bh + gap), 98, bh, "Report Bugs", true, 8);
+            menuButton(ui, bx, by + 3 * (bh + gap), 98, bh, "Options...", true);  // 2
+            menuButton(ui, bx + 102, by + 3 * (bh + gap), 98, bh, "Open to LAN",
+                    client == null && server == null, 3);                       // LAN when single player
+            menuButton(ui, bx, by + 4 * (bh + gap), bw, bh,
+                    "Save and Quit to Title", true);                            // 4
             ui.flush();
+            // R3-D: waypoint list (over the dimmed pause menu)
+            HudOverlay.render(this, ui, w, h);
             return;
         }
+
+        // alpha 0.2.6: Advancements / Statistics screens opened from the
+        // pause menu - vanilla panels over the dimmed world
+        if (mode == Mode.ADVANCEMENTS || mode == Mode.STATISTICS) {
+            ui.quad(0, 0, w, h, 0, 0, 0, 0.62f);
+            ui.flush();
+            if (mode == Mode.ADVANCEMENTS) drawAdvancementsScreen(w, h);
+            else drawStatisticsScreen(w, h);
+            return;
+        }
+
+        // R3-D: boss bar, raid banner, waypoint labels, F3 extras,
+        // command-block editor panel (drawn from one additive layer)
+        HudOverlay.render(this, ui, w, h);
+    }
+
+    /** Scroll state for the two pause-menu list screens. */
+    private int listScreenScroll = 0;
+    private List<float[]> listRowRects = new ArrayList<>();
+
+    /** Vanilla-style "Advancements" screen: scrollable done/undone list. */
+    private void drawAdvancementsScreen(int w, int h) {
+        List<com.mineclone.data.Advancements.AdvView> views =
+                com.mineclone.data.Advancements.snapshot();
+        int[] prog = com.mineclone.data.Advancements.progress();
+        float pw = Math.min(340, w - 24);
+        float ph = Math.min(h - 60, 220);
+        float px = (w - pw) / 2f;
+        float py = Math.max(12, (h - ph) / 2f - 14);
+        drawPanel(px, py, pw, ph);
+        ui.textCenteredShadowed(py + 6, "Advancements", 1.0f, 1, 1, 1, 1);
+        String head = prog[0] + " / " + prog[1] + " completed";
+        ui.textCentered(py + 20, head, 0.8f, 0.45f, 0.45f, 0.47f, 1);
+
+        float rowH = 30;
+        float listTop = py + 34;
+        int visible = Math.max(1, (int) ((py + ph - 8 - listTop) / rowH));
+        int maxScroll = Math.max(0, views.size() - visible);
+        if (listScreenScroll > maxScroll) listScreenScroll = maxScroll;
+        if (listScreenScroll < 0) listScreenScroll = 0;
+        listRowRects.clear();
+        float y = listTop;
+        for (int i = 0; i < visible; i++) {
+            int idx = listScreenScroll + i;
+            if (idx >= views.size()) break;
+            com.mineclone.data.Advancements.AdvView av = views.get(idx);
+            // row band: done rows tinted dark green, challenge rows gold text
+            ui.quad(px + 4, y, pw - 8, rowH - 2,
+                    av.done ? 0.13f : 0.21f, av.done ? 0.19f : 0.21f,
+                    av.done ? 0.13f : 0.22f, 0.9f);
+            drawItemIcon(px + 8, y + 6, 16, av.icon);
+            String title = av.title + (av.challenge ? " (challenge)" : "");
+            ui.text(px + 30, y + 5, title, 0.85f,
+                    av.done ? 1f : 0.65f, av.done ? 0.95f : 0.65f,
+                    av.done ? 1f : 0.68f, 1);
+            ui.text(px + 30, y + 16, av.description, 0.7f, 0.85f, 0.85f, 0.85f, 0.95f);
+            listRowRects.add(new float[] {px + 4, y, pw - 8, rowH - 2, idx});
+            y += rowH;
+        }
+        // page hint inside the panel bottom edge
+        if (views.size() > visible) {
+            String page = "Page " + (listScreenScroll / visible + 1) + "/"
+                    + ((views.size() + visible - 1) / visible);
+            ui.text(px + 6, py + ph - 10, page, 0.7f, 0.4f, 0.4f, 0.42f, 1);
+        }
+        menuHits.clear();
+        nextMenuId = 1;
+        menuButton(ui, (w - 150) / 2f, py + ph + 6, 150, 20, "Done", true, 1);
+        ui.flush();
+    }
+
+    /** Vanilla-style "Statistics" screen from the pause menu. */
+    private void drawStatisticsScreen(int w, int h) {
+        Map<String, String> stats = com.mineclone.data.Stats.snapshot();
+        float pw = Math.min(300, w - 24);
+        float ph = 34 + stats.size() * 20 + 36;
+        float px = (w - pw) / 2f;
+        float py = Math.max(12, Math.min((h - ph) / 2f, h - ph - 30));
+        drawPanel(px, py, pw, ph);
+        ui.textCenteredShadowed(py + 8, "Statistics", 1.0f, 1, 1, 1, 1);
+        float y = py + 32;
+        for (Map.Entry<String, String> e : stats.entrySet()) {
+            ui.text(px + 14, y, e.getKey(), 0.9f, 0.30f, 0.30f, 0.32f, 1);
+            String v = e.getValue();
+            ui.text(px + pw - 14 - ui.textWidth(v, 0.9f), y, v,
+                    0.9f, 0.15f, 0.35f, 0.15f, 1);
+            y += 20;
+        }
+        menuHits.clear();
+        nextMenuId = 1;
+        menuButton(ui, (w - 150) / 2f, py + ph + 6, 150, 20, "Done", true, 1);
+        ui.flush();
     }
 
     /** Hollow rectangle (classic selection frames / borders). */
@@ -5925,100 +7918,118 @@ public final class Game {
      */
     private static final Map<Integer, String> REAL_ITEM_NAMES = new HashMap<>();
     static {
-        REAL_ITEM_NAMES.put(Items.STICK & 0xFF, "stick");
-        REAL_ITEM_NAMES.put(Items.WOOD_PICKAXE & 0xFF, "wood_pickaxe");
-        REAL_ITEM_NAMES.put(Items.WOOD_AXE & 0xFF, "wood_axe");
-        REAL_ITEM_NAMES.put(Items.WOOD_SHOVEL & 0xFF, "wood_shovel");
-        REAL_ITEM_NAMES.put(Items.WOOD_HOE & 0xFF, "wood_hoe");
-        REAL_ITEM_NAMES.put(Items.WOOD_SWORD & 0xFF, "wood_sword");
-        REAL_ITEM_NAMES.put(Items.STONE_PICKAXE & 0xFF, "stone_pickaxe");
-        REAL_ITEM_NAMES.put(Items.STONE_AXE & 0xFF, "stone_axe");
-        REAL_ITEM_NAMES.put(Items.STONE_SHOVEL & 0xFF, "stone_shovel");
-        REAL_ITEM_NAMES.put(Items.STONE_HOE & 0xFF, "stone_hoe");
-        REAL_ITEM_NAMES.put(Items.STONE_SWORD & 0xFF, "stone_sword");
-        REAL_ITEM_NAMES.put(Items.IRON_PICKAXE & 0xFF, "iron_pickaxe");
-        REAL_ITEM_NAMES.put(Items.IRON_AXE & 0xFF, "iron_axe");
-        REAL_ITEM_NAMES.put(Items.IRON_SHOVEL & 0xFF, "iron_shovel");
-        REAL_ITEM_NAMES.put(Items.IRON_HOE & 0xFF, "iron_hoe");
-        REAL_ITEM_NAMES.put(Items.IRON_SWORD & 0xFF, "iron_sword");
-        REAL_ITEM_NAMES.put(Items.GOLD_PICKAXE & 0xFF, "gold_pickaxe");
-        REAL_ITEM_NAMES.put(Items.GOLD_AXE & 0xFF, "gold_axe");
-        REAL_ITEM_NAMES.put(Items.GOLD_SHOVEL & 0xFF, "gold_shovel");
-        REAL_ITEM_NAMES.put(Items.GOLD_HOE & 0xFF, "gold_hoe");
-        REAL_ITEM_NAMES.put(Items.GOLD_SWORD & 0xFF, "gold_sword");
-        REAL_ITEM_NAMES.put(Items.DIAMOND_PICKAXE & 0xFF, "diamond_pickaxe");
-        REAL_ITEM_NAMES.put(Items.DIAMOND_AXE & 0xFF, "diamond_axe");
-        REAL_ITEM_NAMES.put(Items.DIAMOND_SHOVEL & 0xFF, "diamond_shovel");
-        REAL_ITEM_NAMES.put(Items.DIAMOND_HOE & 0xFF, "diamond_hoe");
-        REAL_ITEM_NAMES.put(Items.DIAMOND_SWORD & 0xFF, "diamond_sword");
-        REAL_ITEM_NAMES.put(Items.BOW & 0xFF, "bow");
-        REAL_ITEM_NAMES.put(Items.ARROW & 0xFF, "arrow");
-        REAL_ITEM_NAMES.put(Items.COAL & 0xFF, "coal");
-        REAL_ITEM_NAMES.put(Items.GOLD_INGOT & 0xFF, "gold_ingot");
-        REAL_ITEM_NAMES.put(Items.DIAMOND & 0xFF, "diamond");
-        REAL_ITEM_NAMES.put(Items.EMERALD & 0xFF, "emerald");
-        REAL_ITEM_NAMES.put(Items.REDSTONE & 0xFF, "redstone");
-        REAL_ITEM_NAMES.put(Items.LAPIS & 0xFF, "lapis");
-        REAL_ITEM_NAMES.put(Items.FLINT & 0xFF, "flint");
-        REAL_ITEM_NAMES.put(Items.CLAY_BALL & 0xFF, "clay_ball");
-        REAL_ITEM_NAMES.put(Items.BRICK_ITEM & 0xFF, "brick");
-        REAL_ITEM_NAMES.put(Items.PAPER & 0xFF, "paper");
-        REAL_ITEM_NAMES.put(Items.BOOK & 0xFF, "book");
-        REAL_ITEM_NAMES.put(Items.STRING & 0xFF, "string");
-        REAL_ITEM_NAMES.put(Items.BONE & 0xFF, "bone");
-        REAL_ITEM_NAMES.put(Items.FEATHER & 0xFF, "feather");
-        REAL_ITEM_NAMES.put(Items.LEATHER & 0xFF, "leather");
-        REAL_ITEM_NAMES.put(Items.GUNPOWDER & 0xFF, "gunpowder");
-        REAL_ITEM_NAMES.put(Items.WHEAT & 0xFF, "wheat");
-        REAL_ITEM_NAMES.put(Items.SEEDS & 0xFF, "seeds");
-        REAL_ITEM_NAMES.put(Items.IRON_INGOT & 0xFF, "iron_ingot");
-        REAL_ITEM_NAMES.put(Items.LEATHER_HELMET & 0xFF, "leather_helmet");
-        REAL_ITEM_NAMES.put(Items.LEATHER_CHESTPLATE & 0xFF, "leather_chestplate");
-        REAL_ITEM_NAMES.put(Items.LEATHER_LEGGINGS & 0xFF, "leather_leggings");
-        REAL_ITEM_NAMES.put(Items.LEATHER_BOOTS & 0xFF, "leather_boots");
-        REAL_ITEM_NAMES.put(Items.IRON_HELMET & 0xFF, "iron_helmet");
-        REAL_ITEM_NAMES.put(Items.IRON_CHESTPLATE & 0xFF, "iron_chestplate");
-        REAL_ITEM_NAMES.put(Items.IRON_LEGGINGS & 0xFF, "iron_leggings");
-        REAL_ITEM_NAMES.put(Items.IRON_BOOTS & 0xFF, "iron_boots");
-        REAL_ITEM_NAMES.put(Items.GOLD_HELMET & 0xFF, "gold_helmet");
-        REAL_ITEM_NAMES.put(Items.GOLD_CHESTPLATE & 0xFF, "gold_chestplate");
-        REAL_ITEM_NAMES.put(Items.GOLD_LEGGINGS & 0xFF, "gold_leggings");
-        REAL_ITEM_NAMES.put(Items.GOLD_BOOTS & 0xFF, "gold_boots");
-        REAL_ITEM_NAMES.put(Items.DIAMOND_HELMET & 0xFF, "diamond_helmet");
-        REAL_ITEM_NAMES.put(Items.DIAMOND_CHESTPLATE & 0xFF, "diamond_chestplate");
-        REAL_ITEM_NAMES.put(Items.DIAMOND_LEGGINGS & 0xFF, "diamond_leggings");
-        REAL_ITEM_NAMES.put(Items.DIAMOND_BOOTS & 0xFF, "diamond_boots");
+        REAL_ITEM_NAMES.put(Items.STICK, "stick");
+        REAL_ITEM_NAMES.put(Items.WOOD_PICKAXE, "wood_pickaxe");
+        REAL_ITEM_NAMES.put(Items.WOOD_AXE, "wood_axe");
+        REAL_ITEM_NAMES.put(Items.WOOD_SHOVEL, "wood_shovel");
+        REAL_ITEM_NAMES.put(Items.WOOD_HOE, "wood_hoe");
+        REAL_ITEM_NAMES.put(Items.WOOD_SWORD, "wood_sword");
+        REAL_ITEM_NAMES.put(Items.STONE_PICKAXE, "stone_pickaxe");
+        REAL_ITEM_NAMES.put(Items.STONE_AXE, "stone_axe");
+        REAL_ITEM_NAMES.put(Items.STONE_SHOVEL, "stone_shovel");
+        REAL_ITEM_NAMES.put(Items.STONE_HOE, "stone_hoe");
+        REAL_ITEM_NAMES.put(Items.STONE_SWORD, "stone_sword");
+        REAL_ITEM_NAMES.put(Items.IRON_PICKAXE, "iron_pickaxe");
+        REAL_ITEM_NAMES.put(Items.IRON_AXE, "iron_axe");
+        REAL_ITEM_NAMES.put(Items.IRON_SHOVEL, "iron_shovel");
+        REAL_ITEM_NAMES.put(Items.IRON_HOE, "iron_hoe");
+        REAL_ITEM_NAMES.put(Items.IRON_SWORD, "iron_sword");
+        REAL_ITEM_NAMES.put(Items.GOLD_PICKAXE, "gold_pickaxe");
+        REAL_ITEM_NAMES.put(Items.GOLD_AXE, "gold_axe");
+        REAL_ITEM_NAMES.put(Items.GOLD_SHOVEL, "gold_shovel");
+        REAL_ITEM_NAMES.put(Items.GOLD_HOE, "gold_hoe");
+        REAL_ITEM_NAMES.put(Items.GOLD_SWORD, "gold_sword");
+        REAL_ITEM_NAMES.put(Items.DIAMOND_PICKAXE, "diamond_pickaxe");
+        REAL_ITEM_NAMES.put(Items.DIAMOND_AXE, "diamond_axe");
+        REAL_ITEM_NAMES.put(Items.DIAMOND_SHOVEL, "diamond_shovel");
+        REAL_ITEM_NAMES.put(Items.DIAMOND_HOE, "diamond_hoe");
+        REAL_ITEM_NAMES.put(Items.DIAMOND_SWORD, "diamond_sword");
+        REAL_ITEM_NAMES.put(Items.BOW, "bow");
+        REAL_ITEM_NAMES.put(Items.ARROW, "arrow");
+        REAL_ITEM_NAMES.put(Items.COAL, "coal");
+        REAL_ITEM_NAMES.put(Items.GOLD_INGOT, "gold_ingot");
+        REAL_ITEM_NAMES.put(Items.DIAMOND, "diamond");
+        REAL_ITEM_NAMES.put(Items.EMERALD, "emerald");
+        REAL_ITEM_NAMES.put(Items.REDSTONE, "redstone");
+        REAL_ITEM_NAMES.put(Items.LAPIS, "lapis");
+        REAL_ITEM_NAMES.put(Items.FLINT, "flint");
+        REAL_ITEM_NAMES.put(Items.CLAY_BALL, "clay_ball");
+        REAL_ITEM_NAMES.put(Items.BRICK_ITEM, "brick");
+        REAL_ITEM_NAMES.put(Items.PAPER, "paper");
+        REAL_ITEM_NAMES.put(Items.BOOK, "book");
+        REAL_ITEM_NAMES.put(Items.STRING, "string");
+        REAL_ITEM_NAMES.put(Items.BONE, "bone");
+        REAL_ITEM_NAMES.put(Items.FEATHER, "feather");
+        REAL_ITEM_NAMES.put(Items.LEATHER, "leather");
+        REAL_ITEM_NAMES.put(Items.GUNPOWDER, "gunpowder");
+        REAL_ITEM_NAMES.put(Items.WHEAT, "wheat");
+        REAL_ITEM_NAMES.put(Items.SEEDS, "seeds");
+        REAL_ITEM_NAMES.put(Items.IRON_INGOT, "iron_ingot");
+        REAL_ITEM_NAMES.put(Items.LEATHER_HELMET, "leather_helmet");
+        REAL_ITEM_NAMES.put(Items.LEATHER_CHESTPLATE, "leather_chestplate");
+        REAL_ITEM_NAMES.put(Items.LEATHER_LEGGINGS, "leather_leggings");
+        REAL_ITEM_NAMES.put(Items.LEATHER_BOOTS, "leather_boots");
+        REAL_ITEM_NAMES.put(Items.IRON_HELMET, "iron_helmet");
+        REAL_ITEM_NAMES.put(Items.IRON_CHESTPLATE, "iron_chestplate");
+        REAL_ITEM_NAMES.put(Items.IRON_LEGGINGS, "iron_leggings");
+        REAL_ITEM_NAMES.put(Items.IRON_BOOTS, "iron_boots");
+        REAL_ITEM_NAMES.put(Items.GOLD_HELMET, "gold_helmet");
+        REAL_ITEM_NAMES.put(Items.GOLD_CHESTPLATE, "gold_chestplate");
+        REAL_ITEM_NAMES.put(Items.GOLD_LEGGINGS, "gold_leggings");
+        REAL_ITEM_NAMES.put(Items.GOLD_BOOTS, "gold_boots");
+        REAL_ITEM_NAMES.put(Items.DIAMOND_HELMET, "diamond_helmet");
+        REAL_ITEM_NAMES.put(Items.DIAMOND_CHESTPLATE, "diamond_chestplate");
+        REAL_ITEM_NAMES.put(Items.DIAMOND_LEGGINGS, "diamond_leggings");
+        REAL_ITEM_NAMES.put(Items.DIAMOND_BOOTS, "diamond_boots");
         // spawn eggs (ids 239..248, Mob.Type ordinal order)
-        REAL_ITEM_NAMES.put(Items.EGG_PIG & 0xFF, "egg_pig");
-        REAL_ITEM_NAMES.put(Items.EGG_ZOMBIE & 0xFF, "egg_zombie");
-        REAL_ITEM_NAMES.put(Items.EGG_SHEEP & 0xFF, "egg_sheep");
-        REAL_ITEM_NAMES.put(Items.EGG_CREEPER & 0xFF, "egg_creeper");
-        REAL_ITEM_NAMES.put(Items.EGG_COW & 0xFF, "egg_cow");
-        REAL_ITEM_NAMES.put(Items.EGG_CHICKEN & 0xFF, "egg_chicken");
-        REAL_ITEM_NAMES.put(Items.EGG_SKELETON & 0xFF, "egg_skeleton");
-        REAL_ITEM_NAMES.put(Items.EGG_SPIDER & 0xFF, "egg_spider");
-        REAL_ITEM_NAMES.put(Items.EGG_WOLF & 0xFF, "egg_wolf");
-        REAL_ITEM_NAMES.put(Items.EGG_VILLAGER & 0xFF, "egg_villager");
+        REAL_ITEM_NAMES.put(Items.EGG_PIG, "egg_pig");
+        REAL_ITEM_NAMES.put(Items.EGG_ZOMBIE, "egg_zombie");
+        REAL_ITEM_NAMES.put(Items.EGG_SHEEP, "egg_sheep");
+        REAL_ITEM_NAMES.put(Items.EGG_CREEPER, "egg_creeper");
+        REAL_ITEM_NAMES.put(Items.EGG_COW, "egg_cow");
+        REAL_ITEM_NAMES.put(Items.EGG_CHICKEN, "egg_chicken");
+        REAL_ITEM_NAMES.put(Items.EGG_SKELETON, "egg_skeleton");
+        REAL_ITEM_NAMES.put(Items.EGG_SPIDER, "egg_spider");
+        REAL_ITEM_NAMES.put(Items.EGG_WOLF, "egg_wolf");
+        REAL_ITEM_NAMES.put(Items.EGG_VILLAGER, "egg_villager");
         // food pseudo-blocks: the game's foods are Block ids, not Items
         // registry entries (only a few are mirrored there) - every one has a
         // baked icon in atlas_items.png (real_tiles.json "game_block_items")
-        REAL_ITEM_NAMES.put(Items.APPLE & 0xFF, "apple");                 // 29
-        REAL_ITEM_NAMES.put(Items.BREAD & 0xFF, "bread");                 // 30
-        REAL_ITEM_NAMES.put(Items.PORKCHOP & 0xFF, "porkchop");           // 93
+        REAL_ITEM_NAMES.put(Items.APPLE, "apple");                 // 29
+        REAL_ITEM_NAMES.put(Items.BREAD, "bread");                 // 30
+        REAL_ITEM_NAMES.put(Items.PORKCHOP, "porkchop");           // 93
         REAL_ITEM_NAMES.put(94, "cooked_porkchop");                       // block id, no Items constant
         REAL_ITEM_NAMES.put(95, "mutton");
         REAL_ITEM_NAMES.put(96, "cooked_mutton");
-        REAL_ITEM_NAMES.put(Items.BEEF & 0xFF, "beef");                   // 97
-        REAL_ITEM_NAMES.put(Items.COOKED_BEEF & 0xFF, "cooked_beef");     // 98
+        REAL_ITEM_NAMES.put(Items.BEEF, "beef");                   // 97
+        REAL_ITEM_NAMES.put(Items.COOKED_BEEF, "cooked_beef");     // 98
         REAL_ITEM_NAMES.put(99, "chicken");
-        REAL_ITEM_NAMES.put(Items.COOKED_CHICKEN & 0xFF, "cooked_chicken"); // 100
-        REAL_ITEM_NAMES.put(Items.CARROT & 0xFF, "carrot");               // 101
-        REAL_ITEM_NAMES.put(Items.POTATO & 0xFF, "potato");               // 102
+        REAL_ITEM_NAMES.put(Items.COOKED_CHICKEN, "cooked_chicken"); // 100
+        REAL_ITEM_NAMES.put(Items.CARROT, "carrot");               // 101
+        REAL_ITEM_NAMES.put(Items.POTATO, "potato");               // 102
         REAL_ITEM_NAMES.put(103, "baked_potato");
         REAL_ITEM_NAMES.put(104, "melon_slice");
         REAL_ITEM_NAMES.put(105, "golden_apple");
         REAL_ITEM_NAMES.put(106, "cookie");
         REAL_ITEM_NAMES.put(107, "rotten_flesh");
+        // W1 item wave (ids 300..313): real atlas_items.png icons via the
+        // same game_items direct-id path ("game_items" names in
+        // real_tiles.json; the UI draws them through realItemTile()).
+        REAL_ITEM_NAMES.put(Items.BLAZE_POWDER, "blaze_powder");           // 300
+        REAL_ITEM_NAMES.put(Items.MAGMA_CREAM, "magma_cream");             // 301
+        REAL_ITEM_NAMES.put(Items.GHAST_TEAR, "ghast_tear");               // 302
+        REAL_ITEM_NAMES.put(Items.HONEYCOMB, "honeycomb");                 // 303
+        REAL_ITEM_NAMES.put(Items.HONEY_BOTTLE, "honey_bottle");           // 304
+        REAL_ITEM_NAMES.put(Items.SWEET_BERRIES, "sweet_berries");         // 305
+        REAL_ITEM_NAMES.put(Items.GLOW_BERRIES, "glow_berries");           // 306
+        REAL_ITEM_NAMES.put(Items.SPIDER_EYE, "spider_eye");               // 307
+        REAL_ITEM_NAMES.put(Items.FIRE_CHARGE, "fire_charge");             // 308
+        REAL_ITEM_NAMES.put(Items.EXPERIENCE_BOTTLE, "experience_bottle"); // 309
+        REAL_ITEM_NAMES.put(Items.TOTEM_OF_UNDYING, "totem_of_undying");   // 310
+        REAL_ITEM_NAMES.put(Items.BOWL, "bowl");                           // 311
+        REAL_ITEM_NAMES.put(Items.MUSIC_DISC_13, "music_disc_13");         // 312
+        REAL_ITEM_NAMES.put(Items.MUSIC_DISC_CAT, "music_disc_cat");       // 313
+        REAL_ITEM_NAMES.put(Items.GOLDEN_APPLE, "golden_apple");           // 314
     }
 
     /** GL id of textures/atlas_items.png (-1 = not loaded, 0 = load failed). */
@@ -6036,8 +8047,8 @@ public final class Game {
      * Baked item-atlas tile for an inventory id, or -1 when the id has no
      * real icon (then the procedural icon path draws instead).
      */
-    private static int realItemTile(byte id) {
-        String name = REAL_ITEM_NAMES.get(id & 0xFF);
+    private static int realItemTile(int id) {
+        String name = REAL_ITEM_NAMES.get(id);
         if (name == null) return -1;
         int tile = com.mineclone.render.RealTiles.itemTileOf(name);
         return tile >= 0 ? tile : -1;
@@ -6049,7 +8060,7 @@ public final class Game {
      * all food pseudo-blocks), classic isometric cube for full blocks, flat
      * procedural tile for the remaining plants / torches / wire.
      */
-    private void drawItemIcon(float x, float y, float size, byte id) {
+    private void drawItemIcon(float x, float y, float size, int id) {
         int tile = realItemTile(id);
         int atlasTex = tile >= 0 ? itemAtlasTexture() : 0;
         if (tile >= 0 && atlasTex > 0) {
@@ -6092,8 +8103,106 @@ public final class Game {
             ui.quad(2, h - 30, Math.min(w - 4, ui.textWidth(line, 1.0f) + 8), 12,
                     0, 0, 0, 0.55f);
             ui.text(4, h - 27, line, 1.0f, 1, 1, 1, 0.95f);
+            // alpha 0.2.6: vanilla-style command suggestions while typing a
+            // "/ ..." message (first entry = what TAB completes)
+            List<ChatSug> sug = chatSuggestions();
+            if (!sug.isEmpty()) drawChatSuggestions(sug, h);
         }
         ui.flush();
+    }
+
+    /** One suggestion: {display line, completion tail appended on TAB}. */
+    private static final class ChatSug {
+        final String label, completion;
+        ChatSug(String label, String completion) {
+            this.label = label; this.completion = completion;
+        }
+    }
+
+    /** Static command table for the suggestions popup: {name, usage}. */
+    private static final String[][] COMMAND_SUGGESTIONS = {
+            {"/help", "/help"},
+            {"/time", "/time day|night|noon|midnight|<0-1>"},
+            {"/give", "/give <item> [count]"},
+            {"/tp", "/tp <x> <y> <z>"},
+            {"/locate", "/locate <structure>"},
+            {"/gamemode", "/gamemode survival|creative"},
+            {"/weather", "/weather clear|rain|thunder"},
+            {"/difficulty", "/difficulty peaceful|easy|normal|hard"},
+            {"/seed", "/seed"},
+            {"/clear", "/clear"},
+            {"/xp", "/xp <amount>"},
+            {"/kill", "/kill"},
+    };
+
+    /**
+     * Builds the suggestion list for the text currently typed in chat:
+     * - typing the first word: matching command names + their usage;
+     * - typing an argument: the valid options of that command
+     *   (structures for /locate and /tp, weather, gamemode, difficulty).
+     */
+    private List<ChatSug> chatSuggestions() {
+        String text = chatInput.toString();
+        if (text.isEmpty() || text.charAt(0) != '/') return List.of();
+        String[] parts = text.substring(1).split(" ", -1);
+        String typed = parts[parts.length - 1].toLowerCase();
+        String head = parts[0].toLowerCase();
+        List<ChatSug> out = new ArrayList<>();
+        if (parts.length == 1) {
+            for (String[] cmd : COMMAND_SUGGESTIONS) {
+                if (typed.isEmpty() || cmd[0].substring(1).startsWith(typed)) {
+                    out.add(new ChatSug(cmd[1], cmd[0].substring(1)));
+                }
+                if (out.size() >= 9) break;
+            }
+            return out;
+        }
+        // argument suggestions for known commands (case: "/cmd " typed)
+        List<String> opts = new ArrayList<>();
+        switch (head) {
+            case "locate", "tp" -> {
+                for (String k : LOCATE_KINDS) opts.add(k);
+            }
+            case "weather" -> { opts.add("clear"); opts.add("rain"); opts.add("thunder"); }
+            case "gamemode" -> { opts.add("survival"); opts.add("creative"); }
+            case "difficulty" -> { opts.add("peaceful"); opts.add("easy");
+                    opts.add("normal"); opts.add("hard"); }
+            case "time" -> { opts.add("day"); opts.add("night");
+                    opts.add("noon"); opts.add("midnight"); }
+            default -> { return List.of(); }
+        }
+        for (String o : opts) {
+            if (o.startsWith(typed)) {
+                out.add(new ChatSug(head + " " + o, o));
+            }
+        }
+        return out;
+    }
+
+    /** Draws the suggestion panel above the chat input (vanilla style). */
+    private void drawChatSuggestions(List<ChatSug> sug, int h) {
+        float rowH = 12, pad = 2;
+        float boxH = sug.size() * rowH + pad * 2;
+        float boxY = h - 34 - boxH;
+        ui.quad(2, boxY, Math.min(wGui() - 4, 320), boxH, 0.02f, 0.02f, 0.03f, 0.8f);
+        ui.quad(2, boxY, Math.min(wGui() - 4, 320), 1, 1, 1, 1, 0.25f);
+        float y = boxY + pad;
+        for (int i = 0; i < sug.size(); i++) {
+            ChatSug s = sug.get(i);
+            if (i == 0) {
+                ui.quad(3, y - 1, Math.min(wGui() - 6, 318), rowH - 1,
+                        1, 1, 1, 0.10f);
+            }
+            ui.text(6, y, s.label, 1.0f,
+                    i == 0 ? 1f : 0.75f, i == 0 ? 1f : 0.75f, i == 0 ? 1f : 0.75f, 0.95f);
+            y += rowH;
+        }
+        ui.flush();
+    }
+
+    /** Current GUI width in GUI units (for the suggestion panel). */
+    private int wGui() {
+        return ui != null ? ui.guiW() : Config.WIN_W;
     }
 
     private void drawDebug(int w, int h, boolean generating) {
@@ -6112,7 +8221,7 @@ public final class Game {
         else if (yawDeg < 225) facing = "south (+Z)";
         else facing = "east (+X)";
         List<String> lines = new ArrayList<>(List.of(
-                String.format("AtlasCraft 2.6  %d fps (%s)", fps,
+                String.format("AtlasCraft %s  %d fps (%s)", Config.VERSION, fps,
                         mode == Mode.PAUSE ? "paused" : mode.name().toLowerCase()),
                 String.format("XYZ: %.2f / %.2f / %.2f", player.x, player.y, player.z),
                 String.format("Facing: %s (yaw %.1f, pitch %.1f)", facing,
@@ -6134,7 +8243,12 @@ public final class Game {
                         eating ? "yes" : "no"),
                 String.format("Render: %d chunks  %d vertices  meshQ: %d  lightQ: %d  tickQ: %d",
                         worldRenderer.lastFrameChunks, worldRenderer.lastFrameVertices,
-                        world.dirtyMeshCount(), world.dirtyLightCount(), world.tickQueueSize())
+                        world.dirtyMeshCount(), world.dirtyLightCount(), world.tickQueueSize()),
+                String.format("Render Distance: effective %d (slider %d, memory cap %d)",
+                        effRd(), rd(), Options.heapCapRd()),
+                // F4: the heap readouts existed but were never shown anywhere
+                String.format("Mem: %d / %d MB  World: %s", heapUsedMb(), heapMaxMb(),
+                        world.worldType())
         ));
         if (client == null) {
             lines.add(String.format("Mobs: %d  Items: %d%s", mobs.size(), items.size(),
@@ -6178,13 +8292,17 @@ public final class Game {
     static final int LAY_FURNACE = 2;
     static final int LAY_CHEST = 3;
     static final int LAY_CREATIVE = 4;    // survival inventory + creative palette
+    static final int LAY_CREATIVE2 = 5;   // 26.2 full-screen creative grid
 
     static final float PANEL_W = 176;     // classic container panel width
 
     /** Panel height: the creative palette extends the panel to fit 2 palette
-     *  rows + page buttons below the hotbar row. */
+     *  rows + page buttons below the hotbar row; the 26.2 creative grid uses
+     *  its own compact tab + 5-row layout. */
     static float panelH(int screen) {
-        return screen == LAY_CREATIVE ? 252 : 166;
+        return screen == LAY_CREATIVE ? 252
+                : screen == LAY_CREATIVE2 ? 176
+                : 166;
     }
 
     /** Top edge of the shared 3x9 storage grid (painted row 83). */
@@ -6231,6 +8349,25 @@ public final class Game {
     static float paletteGridTop(float py) { return hotbarRowTop(py) + SLOT + 16; }
     static float paletteArrowY(float py)  { return paletteGridTop(py) + 2 * SLOT + 2; }
 
+    // ---- 26.2: full-screen creative grid (page label, tabs, 9x5 grid) -------
+    static float creativePageRowY(float py)  { return py + 6; }
+    static float creativeTabsTop(float py)   { return py + 24; }
+    static float creativeTabX(float px, int i) { return px + 7 + i * 23; }
+    static float creativeTabW()              { return 22; }
+    static float creativeTabH()              { return 20; }
+    static float creativeTitleY(float py)    { return py + 48; }
+    static float creativeGridTop(float py)   { return py + 58; }
+    static float creativeHotbarTop(float py) { return creativeGridTop(py) + 5 * SLOT + 4; }
+
+    // ---- 26.2: recipe book (book-shaped toggle on craft table + furnace) ----
+    static float[] recipeBookButtonRect(float px, float py) {
+        return new float[] {px + PANEL_W - 24, py + 4, 20, 16};
+    }
+    /** Recipe book list panel (drawn right of the main panel). */
+    static float recipeBookW()   { return 150; }
+    static float recipeBookH()   { return 166; }
+    static float recipeBookRowH() { return 20; }
+
     /** Chest panel composition: panel_chest.png is painted for the 6-row
      *  large chest (176x222); a game chest has 27 slots, so the panel shows
      *  texture rows 0..69 (title + chest rows 1-3) and resumes at row 126
@@ -6270,6 +8407,16 @@ public final class Game {
             out.add(new float[] {8, 1, furnaceInputX(px), furnaceFuelY(py), SLOT});
             out.add(new float[] {8, 2, furnaceOutputX(px), furnaceOutputY(py), SLOT});
         }
+        if (screen == LAY_CREATIVE2) {
+            float gy = creativeGridTop(py);
+            for (int i = 0; i < 45; i++) {
+                out.add(new float[] {13, i,
+                        storageSlotX(px, i % 9), gy + (i / 9) * SLOT, SLOT});
+            }
+            for (int c = 0; c < 9; c++) {
+                out.add(new float[] {0, c, storageSlotX(px, c), creativeHotbarTop(py), SLOT});
+            }
+        }
         if (screen == LAY_CHEST) {
             for (int r = 0; r < 3; r++) {
                 for (int c = 0; c < 9; c++) {
@@ -6300,8 +8447,25 @@ public final class Game {
     }
 
     private void drawInventoryScreen(int w, int h) {
+        // page-arrow rects belong to the screen that draws them: stale rects
+        // from a previous screen must never eat clicks on this one
+        palettePrevRect = null;
+        paletteNextRect = null;
+        boolean bookScreen = containerType == CONTAINER_FURNACE
+                || (containerType == CONTAINER_NONE && table3);
+        if (!bookScreen) {
+            // the book lives only on the crafting-table and furnace panels
+            if (recipeBookOpen) closeRecipeBook();
+            bookButtonRect = null;
+        }
         if (containerType == CONTAINER_CHEST) { drawChestScreen(w, h); return; }
+        if (containerType == CONTAINER_SMALL) { drawSmallContainerScreen(w, h); return; }
         if (containerType == CONTAINER_FURNACE) { drawFurnaceScreen(w, h); return; }
+        // 26.2 screens
+        if (containerType == CONTAINER_CREATIVE) { drawCreativeScreen(w, h); return; }
+        if (containerType == CONTAINER_ENCHANT) { drawEnchantScreen(w, h); return; }
+        if (containerType == CONTAINER_BREWING) { drawBrewingScreen(w, h); return; }
+        if (containerType == CONTAINER_TRADE) { drawTradeScreen(w, h); return; }
         drawPlayerInventoryScreen(w, h);
     }
 
@@ -6389,6 +8553,38 @@ public final class Game {
         drawInventoryBottom(w, h, px, py, px + 8, true, m);   // painted storage grid
         drawCursorStack(m);
     }
+
+    /**
+     * R3: procedural container screen for arrays whose length differs from a
+     * full chest (hopper buffer = 5, backpack/shulker stacks, cart storage).
+     * Uses the same slot kind 7 (openChest) as the chest screen so the hit
+     * test and the slot mutation logic are shared.
+     */
+    private void drawSmallContainerScreen(int w, int h) {
+        double[] m = mouseGui();
+        slotHits.clear();
+        int n = openChest != null ? openChest.length : 0;
+        int rows = Math.max(1, (n + 8) / 9);
+        float pw = PANEL_W;
+        float ph = 17 + rows * SLOT + 62;
+        float px = (w - pw) / 2;
+        float py = (h - ph) / 2;
+        drawPanel(px, py, pw, ph);
+        ui.text(px + 8, py + 6, smallContainerTitle, 1.0f, 0.40f, 0.40f, 0.42f, 1);
+        ui.flush();
+        for (int i = 0; i < n; i++) {
+            int row = i / 9, col = i % 9;
+            float sx = px + 8 + col * SLOT;
+            float sy = py + 17 + row * SLOT;
+            drawSlotBacking(sx, sy);
+            slotHits.add(new SlotHit(7, i, sx, sy, SLOT));
+            drawSlotItem(sx, sy, openChest[i], m);
+        }
+        ui.flush();
+        drawInventoryBottom(w, h, px, py, px + 8, true, m);
+        drawCursorStack(m);
+    }
+
     private void drawFurnaceScreen(int w, int h) {
         double[] m = mouseGui();
         slotHits.clear();
@@ -6397,6 +8593,7 @@ public final class Game {
         float py = (h - ph) / 2;
         drawPanelTex(sPanelFurnace, px, py, pw, ph, 166);
         ui.text(px + 8, py + 6, "Furnace", 1.0f, 0.40f, 0.40f, 0.42f, 1);
+        drawRecipeBookButton(px, py);   // 26.2 book toggle (top-right)
         ui.flush();
 
         float ix = furnaceInputX(px), iy = furnaceInputY(py);   // painted cell 55,16
@@ -6431,7 +8628,134 @@ public final class Game {
         drawSlotItem(ox2, oy2, openFurnace.output, m);
         ui.flush();
         drawInventoryBottom(w, h, px, py, px + 8, true, m);   // painted storage grid
+        drawRecipeBookIfOpen(px, py, m);   // 26.2 recipe book list panel
         drawCursorStack(m);
+    }
+
+    /** Draws the small book-shaped toggle (top-right of craft/furnace panels). */
+    private void drawRecipeBookButton(float px, float py) {
+        bookButtonRect = recipeBookButtonRect(px, py);
+        double[] m = mouseGui();
+        boolean hover = m[0] >= bookButtonRect[0] && m[0] < bookButtonRect[0] + bookButtonRect[2]
+                && m[1] >= bookButtonRect[1] && m[1] < bookButtonRect[1] + bookButtonRect[3];
+        float x = bookButtonRect[0], y = bookButtonRect[1];
+        // book: brown cover + pale pages + spine (book-shaped, no sprite needed)
+        ui.quad(x, y, 16, 14, 0.42f, 0.26f, 0.12f, 1f);              // cover
+        ui.quad(x + 2, y + 1, 12, 12, 0.93f, 0.89f, 0.80f, 1f);      // pages
+        ui.quad(x + 3, y + 3, 10, 1, 0.72f, 0.68f, 0.60f, 1f);       // text lines
+        ui.quad(x + 3, y + 6, 10, 1, 0.72f, 0.68f, 0.60f, 1f);
+        ui.quad(x + 3, y + 9, 7, 1, 0.72f, 0.68f, 0.60f, 1f);
+        ui.quad(x, y, 2, 14, 0.30f, 0.18f, 0.08f, 1f);               // spine
+        if (recipeBookOpen) {
+            ui.quad(x, y, 16, 14, 1f, 0.75f, 0.25f, 0.35f);          // open tint
+        } else if (hover) {
+            ui.quad(x, y, 16, 14, 1f, 1f, 1f, 0.22f);                // hover highlight
+        }
+        ui.flush();
+    }
+
+    /** Draws the recipe book list panel when it is open (craft/furnace). */
+    private void drawRecipeBookIfOpen(float px, float py, double[] m) {
+        if (!recipeBookOpen) {
+            bookRowRects.clear();
+            bookUpRect = null;
+            bookDownRect = null;
+            return;
+        }
+        List<Crafting.RecipeView> views = Crafting.allViews();
+        float bx = px + PANEL_W + 8;
+        float by = py;
+        float bw = recipeBookW(), bh = recipeBookH();
+        // clamp the book on screen (GUI width comes from the renderer)
+        if (bx + bw > ui.guiW() - 2) bx = ui.guiW() - 2 - bw;
+        drawPanel(bx, by, bw, bh);
+        ui.text(bx + 6, by + 5, "Recipe Book", 1.0f, 0.40f, 0.40f, 0.42f, 1);
+        ui.flush();
+
+        float rowTop = by + 16;
+        float rowH = recipeBookRowH();
+        // alpha 0.2.6: reserve the bottom 14px for the page hint so the
+        // last row no longer collides with "Page x/y"
+        int visible = (int) ((bh - 32) / rowH);
+        if (recipeBookScroll > Math.max(0, views.size() - visible)) {
+            recipeBookScroll = Math.max(0, views.size() - visible);
+        }
+        bookRowRects.clear();
+        for (int i = 0; i < visible; i++) {
+            int idx = recipeBookScroll + i;
+            if (idx >= views.size()) break;
+            Crafting.RecipeView rv = views.get(idx);
+            float ry = rowTop + i * rowH;
+            // alpha 0.2.6: cached craftability (was re-scanned every frame)
+            boolean craftable = recipeCraftableCached(idx, rv);
+            boolean hovered = inRect(new float[] {bx + 3, ry, bw - 6, rowH - 2}, m);
+            // row background: subtle band, red flash overlay after a failed fill
+            ui.quad(bx + 3, ry, bw - 6, rowH - 2,
+                    craftable ? 0.10f : 0.20f, craftable ? 0.14f : 0.20f,
+                    craftable ? 0.22f : 0.21f, 0.85f);
+            if (hovered) {
+                ui.quad(bx + 3, ry, bw - 6, rowH - 2, 1, 1, 1, 0.14f);
+                ui.quad(bx + 3, ry, 1, rowH - 2, 1, 1, 1, 0.45f);
+            }
+            drawItemIcon(bx + 6, ry + 2, 14, rv.outId);
+            String name = Items.nameOf(rv.outId);
+            if (rv.outCount > 1) name += " x" + rv.outCount;
+            if (rv.furnace && containerType == CONTAINER_NONE) name += " (furnace)";
+            ui.text(bx + 24, ry + 5, name, 0.8f,
+                    craftable ? 1f : 0.55f, craftable ? 1f : 0.55f,
+                    craftable ? 1f : 0.57f, 0.95f);
+            bookRowRects.add(new float[] {bx + 3, ry, bw - 6, rowH - 2, idx});
+        }
+        // scroll arrows when the list overflows
+        if (views.size() > visible) {
+            bookUpRect = new float[] {bx + bw - 18, by + 3, 14, 12};
+            bookDownRect = new float[] {bx + bw - 18, by + bh - 15, 14, 12};
+            miniButton(ui, bookUpRect, "^", recipeBookScroll > 0);
+            miniButton(ui, bookDownRect, "v",
+                    recipeBookScroll + visible < views.size());
+            // alpha 0.2.6: page indicator like the vanilla book
+            String page = "Page " + (recipeBookScroll / Math.max(1, visible) + 1)
+                    + "/" + ((views.size() + visible - 1) / visible);
+            ui.text(bx + 6, by + bh - 11, page, 0.7f, 0.35f, 0.35f, 0.38f, 0.9f);
+        } else {
+            bookUpRect = null;
+            bookDownRect = null;
+        }
+        // red flash over the whole book after a failed auto-fill
+        if (recipeBookFlash > 0) {
+            ui.quad(bx, by, bw, bh, 1f, 0.15f, 0.1f, recipeBookFlash * 0.5f);
+        }
+        ui.flush();
+        if (!bookRowRects.isEmpty() && !heldStack.isEmpty()) return; // no tooltip while holding
+        // tooltip for the hovered recipe result + a needs-summary line
+        for (float[] r : bookRowRects) {
+            if (inRect(r, m)) {
+                Crafting.RecipeView rv = views.get((int) r[4]);
+                if (rv != null) {
+                    Tooltips.track(r[0], r[1], r[2], r[3], rv.outId, ItemStack.EMPTY);
+                    // alpha 0.2.6: show what the recipe is made of
+                    Tooltips.subline(needsSummary(rv));
+                }
+                break;
+            }
+        }
+    }
+
+    /** "Needs: 4x Oak Planks + 1x Stick" summary for the hovered recipe. */
+    private String needsSummary(Crafting.RecipeView rv) {
+        if (rv == null || rv.groups.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder("Needs: ");
+        int shown = 0;
+        for (Set<Integer> alts : rv.groups) {
+            if (shown >= 3) { sb.append(" + ..."); break; }
+            if (shown > 0) sb.append(" + ");
+            if (!alts.isEmpty()) {
+                int id = alts.iterator().next();
+                sb.append(Items.nameOf(id));
+            }
+            shown++;
+        }
+        return sb.toString();
     }
 
     private void drawPanel(float px, float py, float pw, float ph) {
@@ -6446,11 +8770,16 @@ public final class Game {
     }
 
     private void drawCursorStack(double[] m) {
+        if (heldStack.isEmpty()) {
+            Tooltips.render(ui, m);   // hovered-slot tooltip under the cursor item
+        }
         if (!heldStack.isEmpty()) {
             drawItemIcon((float) m[0] - 8, (float) m[1] - 8, 16, heldStack.id);
-            String cnt = String.valueOf(heldStack.count);
-            ui.text((float) m[0] + 2, (float) m[1] + 1, cnt, 1.0f, 0, 0, 0, 0.9f);
-            ui.text((float) m[0] + 3, (float) m[1], cnt, 1.0f, 1, 1, 1, 1);
+            if (heldStack.count > 1) {
+                String cnt = String.valueOf(heldStack.count);
+                ui.text((float) m[0] + 2, (float) m[1] + 1, cnt, 1.0f, 0, 0, 0, 0.9f);
+                ui.text((float) m[0] + 3, (float) m[1], cnt, 1.0f, 1, 1, 1, 1);
+            }
         }
         ui.flushTex();
         ui.flush();
@@ -6476,6 +8805,12 @@ public final class Game {
             drawPanel(px, py, pw, ph);
         } else {
             drawPanelTex(table3 ? sPanelCraft : sPanelInv, px, py, pw, ph, 166);
+        }
+        // 26.2: book toggle on the crafting-table panel only
+        if (table3) {
+            drawRecipeBookButton(px, py);
+        } else {
+            bookButtonRect = null;
         }
 
         // Slot origins sit exactly on the dark corners painted into the panel
@@ -6537,17 +8872,20 @@ public final class Game {
         // paints over the boots slot that shares its label band.
         float hy = drawInventoryBottom(w, h, px, py, px + 26, true, m);
 
+        // 26.2 recipe book list (crafting table screen)
+        if (table3) drawRecipeBookIfOpen(px, py, m);
+
         // ---- Creative palette (all blocks + food, 2 pages) ----
         if (palette) {
             ui.text(px + 8, paletteLabelY(py), "Creative", 1.0f, 0.40f, 0.40f, 0.42f, 1);
             float palY = paletteGridTop(py);
-            List<Byte> items = creativePaletteIds();
+            List<Integer> items = creativePaletteIds();
             int pages = (items.size() + PALETTE_PAGE - 1) / PALETTE_PAGE;
             for (int i = 0; i < PALETTE_PAGE; i++) {
                 float sx = px + 7 + (i % 9) * SLOT;
                 float sy = palY + (i / 9) * SLOT;
                 drawSlotBacking(sx, sy);
-                byte id = paletteItem(i);
+                int id = paletteItem(i);
                 if (id != Block.AIR) {
                     drawItemIcon(sx + 1, sy + 1, 16, id);
                 }
@@ -6675,7 +9013,7 @@ public final class Game {
     }
 
     /** Tint of an armor piece for the 2D preview, or null when not armor. */
-    private static float[] armorPreviewColor(byte id) {
+    private static float[] armorPreviewColor(int id) {
         int u = id & 0xFF;
         int dh = Items.DIAMOND_HELMET & 0xFF;
         int gh = Items.GOLD_HELMET & 0xFF;
@@ -6694,13 +9032,16 @@ public final class Game {
         boolean hover = mouse[0] >= x && mouse[0] < x + SLOT && mouse[1] >= y && mouse[1] < y + SLOT;
         if (hover) {
             ui.quad(x + 1, y + 1, SLOT - 2, SLOT - 2, 1, 1, 1, 0.42f);
+            Tooltips.track(x, y, SLOT, SLOT, s.id, s);   // stat tooltip near cursor
         }
         drawItemIcon(x + 1, y + 1, 16, s.id);
         drawDurabilityBar(x + 2, y + SLOT - 4, 14, s);
-        String cnt = String.valueOf(s.count);
-        float tw = ui.textWidth(cnt, 1.0f);
-        ui.text(x + SLOT - 1 - tw, y + SLOT - 9, cnt, 1.0f, 0, 0, 0, 0.9f);
-        ui.text(x + SLOT - 2 - tw, y + SLOT - 10, cnt, 1.0f, 1, 1, 1, 0.95f);
+        if (s.count > 1) {   // 26.2: never draw the "1"
+            String cnt = String.valueOf(s.count);
+            float tw = ui.textWidth(cnt, 1.0f);
+            ui.text(x + SLOT - 1 - tw, y + SLOT - 9, cnt, 1.0f, 0, 0, 0, 0.9f);
+            ui.text(x + SLOT - 2 - tw, y + SLOT - 10, cnt, 1.0f, 1, 1, 1, 0.95f);
+        }
     }
 
     /** Small green-to-red durability bar under worn tools and armor. */
@@ -6712,6 +9053,859 @@ public final class Game {
         float r = 1f - frac, g = frac;
         ui.quad(x - 0.5f, y - 0.5f, w + 1, 2.5f, 0, 0, 0, 0.8f);
         ui.quad(x, y, w * frac, 1.5f, r, g, 0.15f, 1);
+    }
+
+    // =========================================================================
+    // ---- 26.2: potion effect HUD icons --------------------------------------
+    // =========================================================================
+
+    /** HUD potion effect icons: colored square + name + seconds, top-right. */
+    private void drawEffectIcons(int w, int h) {
+        if (!vitals.anyEffectActive()) return;
+        float x = w - 10;
+        float y = 8;
+        ui.flush();
+        if (vitals.effectSpeedLeft > 0) {
+            y = effectIconRow(x, y, 0.40f, 0.70f, 1f, "Speed", vitals.effectSpeedLeft);
+        }
+        if (vitals.effectStrengthLeft > 0) {
+            y = effectIconRow(x, y, 0.90f, 0.25f, 0.20f, "Strength", vitals.effectStrengthLeft);
+        }
+        if (vitals.effectRegenLeft > 0) {
+            y = effectIconRow(x, y, 0.95f, 0.45f, 0.60f, "Regen", vitals.effectRegenLeft);
+        }
+        if (vitals.effectNightLeft > 0) {
+            y = effectIconRow(x, y, 0.15f, 0.15f, 0.55f, "Night Vision", vitals.effectNightLeft);
+        }
+        if (vitals.effectFireLeft > 0) {
+            y = effectIconRow(x, y, 0.95f, 0.50f, 0.10f, "Fire Resistance", vitals.effectFireLeft);
+        }
+        ui.flush();
+    }
+
+    /** One effect row (right-aligned); returns the y of the next row. */
+    private float effectIconRow(float rightX, float y, float r, float g, float b,
+                                String label, float secs) {
+        String text = label + " " + (int) Math.ceil(secs) + "s";
+        float tw = ui.textWidth(text, 0.8f);
+        float x = rightX - tw - 14;
+        ui.quad(x, y, 9, 9, r, g, b, 0.95f);
+        ui.text(x + 13, y + 1, text, 0.8f, 0, 0, 0, 0.8f);
+        ui.text(x + 12, y, text, 0.8f, 1, 1, 1, 0.95f);
+        return y + 12;
+    }
+
+    // =========================================================================
+    // ---- 26.2: full-screen creative inventory (PE-style category grid) ------
+    // =========================================================================
+
+    private static final String[] CREATIVE_TABS = {
+            "Blocks", "Nature", "Redstone", "Tools", "Combat", "Food", "Misc"};
+    private static final int CAT_BLOCKS = 0, CAT_NATURE = 1, CAT_REDSTONE = 2,
+            CAT_TOOLS = 3, CAT_COMBAT = 4, CAT_FOOD = 5, CAT_MISC = 6;
+    private static final int CREATIVE_PER_PAGE = 45;   // 9 x 5 grid
+
+    /** Rebuilds the 7 category lists from the obtainable palette ids. */
+    private void buildCreativeCategories() {
+        creativeCats.clear();
+        for (int i = 0; i < CREATIVE_TABS.length; i++) creativeCats.add(new ArrayList<>());
+        for (int id : creativePaletteIds()) {
+            // skip ids with no definition at all (unregistered item ids)
+            boolean hasItem = Items.def(id) != null;
+            // W1: ids are plain ints now (no more unsigned-byte dance).
+            boolean hasBlock = Block.registered(id)
+                    && Block.by(id) != Block.by(Block.AIR);
+            if (!hasItem && !hasBlock) continue;
+            creativeCats.get(creativeCategory(id)).add(id);
+        }
+    }
+
+    /**
+     * Category of one obtainable id: 0 Blocks, 1 Nature, 2 Redstone,
+     * 3 Tools, 4 Combat, 5 Food, 6 Misc. Everything unclassified lands in
+     * Misc (materials, spawn eggs, potions, buckets, minecart, ...).
+     */
+    private static int creativeCategory(int id) {
+        // Food first: the food pseudo-blocks and item foods share the tab
+        if (Block.isFood(id) || Items.isFood(id)) return CAT_FOOD;
+        // potions + brewing items live in Misc (PE puts them under Items)
+        if (Items.isPotion(id) || id == Items.GLASS_BOTTLE) return CAT_MISC;
+        Items.ToolType tt = Items.toolType(id);
+        if (tt == Items.ToolType.PICKAXE || tt == Items.ToolType.AXE
+                || tt == Items.ToolType.SHOVEL || tt == Items.ToolType.HOE
+                || id == Items.SHEARS || id == Items.FLINT_AND_STEEL) {
+            return CAT_TOOLS;
+        }
+        if (tt == Items.ToolType.SWORD || tt == Items.ToolType.BOW
+                || id == Items.ARROW || Items.isArmor(id)) {
+            return CAT_COMBAT;
+        }
+        // redstone family: wire/lever/lamp states, piston/repeater/observer/
+        // comparator, redstone block + dust, rails, TNT
+        if (id == Block.WIRE_OFF || id == Block.WIRE_ON
+                || id == Block.LEVER_OFF || id == Block.LEVER_ON
+                || id == Block.LAMP_OFF || id == Block.LAMP_ON
+                || id == Block.REDSTONE_LAMP || id == Block.REDSTONE_LAMP_LIT
+                || id == Block.PISTON || id == Block.STICKY_PISTON
+                || id == Block.PISTON_HEAD
+                || id == Block.REPEATER || id == Block.REPEATER_ON
+                || id == Block.OBSERVER || id == Block.OBSERVER_ON
+                || id == Block.COMPARATOR || id == Block.COMPARATOR_ON
+                || id == Block.REDSTONE_BLOCK
+                || id == Block.RAIL || id == Block.RAIL_POWERED
+                || id == Block.RAIL_DETECTOR
+                || id == Block.TNT || id == Items.REDSTONE) {
+            return CAT_REDSTONE;
+        }
+        // nature: terrain, plants, logs, leaves, ores, fluids, crops, seeds
+        if (id == Block.GRASS || id == Block.DIRT || id == Block.SAND
+                || id == Block.GRAVEL || id == Block.CLAY || id == Block.FARMLAND
+                || id == Block.WATER || id == Block.LAVA
+                || id == Block.ICE || id == Block.SNOW || id == Block.SNOW_BLOCK
+                || id == Block.LOG || id == Block.LEAVES
+                || id == Block.BIRCH_LOG || id == Block.BIRCH_LEAVES
+                || id == Block.SPRUCE_LOG || id == Block.SPRUCE_LEAVES
+                || id == Block.FLOWER || id == Block.TALL_GRASS || id == Block.SAPLING
+                || id == Block.DEAD_BUSH || id == Block.RED_MUSHROOM
+                || id == Block.BROWN_MUSHROOM
+                || id == Block.CACTUS || id == Block.PUMPKIN || id == Block.MELON
+                || id == Block.HAY || id == Block.NETHERRACK
+                || id == Block.COAL_ORE || id == Block.IRON_ORE || id == Block.GOLD_ORE
+                || id == Block.DIAMOND_ORE || id == Block.REDSTONE_ORE
+                || id == Block.LAPIS_ORE || id == Block.EMERALD_ORE
+                || id == Block.PODZOL || id == Block.MYCELIUM
+                || id == Block.COARSE_DIRT || id == Block.PACKED_ICE
+                || id == Items.WHEAT || id == Items.SEEDS) {
+            return CAT_NATURE;
+        }
+        // building blocks: stone family, planks, glass, wool, metal blocks,
+        // functional placeables (chest/furnace/table/bed/door/torch/ladder)
+        if (id == Block.STONE || id == Block.COBBLE || id == Block.MOSSY_COBBLE
+                || id == Block.STONE_BRICKS || id == Block.BRICK || id == Block.PLANKS
+                || id == Block.BIRCH_PLANKS || id == Block.SPRUCE_PLANKS
+                || id == Block.GLASS || id == Block.GLOWSTONE || id == Block.TORCH
+                || id == Block.LADDER || id == Block.SANDSTONE || id == Block.OBSIDIAN
+                || id == Block.BOOKSHELF || id == Block.IRON_BLOCK
+                || id == Block.GOLD_BLOCK || id == Block.DIAMOND_BLOCK
+                || id == Block.EMERALD_BLOCK || id == Block.LAPIS_BLOCK
+                || id == Block.COAL_BLOCK || id == Block.CHEST
+                || id == Block.FURNACE || id == Block.FURNACE_LIT
+                || id == Block.CRAFT_TABLE || id == Block.BEDROCK
+                || id == Block.SLAB_STONE || id == Block.SLAB_PLANKS
+                || id == Block.BED_HEAD || id == Block.BED_FOOT
+                || id == Block.DOOR_LOWER_N || id == Block.COMPUTER) {
+            return CAT_BLOCKS;
+        }
+        if (Block.isStainedGlass(id)) return CAT_BLOCKS;
+        // stone palette wave (granite..mossy bricks) + deepslate stone wave
+        if (id >= Block.GRANITE && id <= Block.MOSSY_BRICKS) return CAT_BLOCKS;
+        if (id >= Block.COPPER_ORE
+                && id <= Block.DEEPSLATE_EMERALD_ORE) return CAT_NATURE;  // 223..231 ores
+        if (id >= Block.COBBLED_DEEPSLATE
+                && id <= Block.CALCITE) return CAT_BLOCKS;               // 232..234
+        if (id >= Block.WOOL_WHITE && id <= Block.WOOL_BLACK) return CAT_BLOCKS;
+        // W1 extended wave (256..275): lodestone/target are the redstone-ish
+        // functional blocks, everything else is building material.
+        if (id >= Block.CRACKED_STONE_BRICKS && id <= Block.RED_SANDSTONE) {
+            return (id == Block.LODESTONE || id == Block.TARGET)
+                    ? CAT_REDSTONE : CAT_BLOCKS;
+        }
+        return CAT_MISC;
+    }
+
+    /** The vanilla-style icon each tab shows. */
+    private static int creativeTabIcon(int tab) {
+        return switch (tab) {
+            case CAT_BLOCKS -> Block.DIRT;          // dirt/grass block
+            case CAT_NATURE -> Block.FLOWER;        // flower / leaves
+            case CAT_REDSTONE -> Items.REDSTONE;
+            case CAT_TOOLS -> Items.IRON_PICKAXE;
+            case CAT_COMBAT -> Items.IRON_SWORD;
+            case CAT_FOOD -> Items.APPLE;
+            default -> Items.BUCKET;
+        };
+    }
+
+    private int creativeCategoryPages() {
+        List<Integer> cat = creativeCats.get(Math.min(creativeCat, creativeCats.size() - 1));
+        return Math.max(1, (cat.size() + CREATIVE_PER_PAGE - 1) / CREATIVE_PER_PAGE);
+    }
+
+    /** The 26.2 creative screen: tabs, page arrows, 9x5 grid, hotbar row. */
+    private void drawCreativeScreen(int w, int h) {
+        double[] m = mouseGui();
+        slotHits.clear();
+        float pw = PANEL_W, ph = panelH(LAY_CREATIVE2);
+        float px = (w - pw) / 2;
+        float py = (h - ph) / 2;
+        panelRect = new float[] {px, py, pw, ph};
+        drawPanel(px, py, pw, ph);
+
+        // ---- page label "1 / N" + left/right arrows (top-center) ----
+        int pages = creativeCategoryPages();
+        float pageY = creativePageRowY(py);
+        palettePrevRect = new float[] {px + 7, pageY, 24, 14};
+        paletteNextRect = new float[] {px + pw - 31, pageY, 24, 14};
+        miniButton(ui, palettePrevRect, "<", creativePage > 0);
+        miniButton(ui, paletteNextRect, ">", creativePage < pages - 1);
+        String pageLabel = (creativePage + 1) + " / " + pages;
+        ui.text(px + pw / 2 - ui.textWidth(pageLabel, 1) / 2, pageY + 4, pageLabel,
+                1.0f, 0.4f, 0.4f, 0.42f, 1);
+        ui.flush();
+
+        // ---- category tabs (vanilla look: the selected tab pops up) ----
+        float tabsY = creativeTabsTop(py);
+        for (int i = 0; i < CREATIVE_TABS.length; i++) {
+            float tx = creativeTabX(px, i);
+            boolean sel = i == creativeCat;
+            float ty = tabsY - (sel ? 2 : 0);
+            float th = creativeTabH() + (sel ? 2 : 0);
+            float base = sel ? 0.63f : 0.48f;
+            ui.quad(tx, ty, creativeTabW(), th, base, base, base + 0.02f, 1);
+            ui.quad(tx, ty, creativeTabW(), 1, 1, 1, 1, sel ? 1f : 0.5f);        // top
+            ui.quad(tx, ty, 1, th, 1, 1, 1, sel ? 1f : 0.5f);                   // left
+            ui.quad(tx + creativeTabW() - 1, ty, 1, th, 0.22f, 0.22f, 0.24f, 1);
+            ui.quad(tx, ty + th - 1, creativeTabW(), 1, 0.22f, 0.22f, 0.24f, 1);
+            drawItemIcon(tx + 4, ty + 3, 14, creativeTabIcon(i));
+        }
+        ui.flush();
+
+        // ---- category title + item grid (9 columns x 5 rows) ----
+        List<Integer> cat = creativeCats.get(Math.min(creativeCat, creativeCats.size() - 1));
+        ui.text(px + 8, creativeTitleY(py), CREATIVE_TABS[creativeCat],
+                1.0f, 0.40f, 0.40f, 0.42f, 1);
+        float gy = creativeGridTop(py);
+        for (int i = 0; i < CREATIVE_PER_PAGE; i++) {
+            float sx = storageSlotX(px, i % 9);
+            float sy = gy + (i / 9) * SLOT;
+            drawSlotBacking(sx, sy);
+            slotHits.add(new SlotHit(SLOT_CREATIVE_GRID, i, sx, sy, SLOT));
+            int idx = creativePage * CREATIVE_PER_PAGE + i;
+            if (idx < cat.size()) {
+                drawSlotItem(sx, sy, new ItemStack(cat.get(idx), 1), m);
+            }
+        }
+        ui.flush();
+
+        // ---- bottom row: the player's 9 hotbar slots (always visible) ----
+        float hy = creativeHotbarTop(py);
+        for (int c = 0; c < 9; c++) {
+            float sx = storageSlotX(px, c);
+            drawSlotBacking(sx, hy);
+            slotHits.add(new SlotHit(0, c, sx, hy, SLOT));
+            drawSlotItem(sx, hy, inv.slots[c], m);
+        }
+        ui.flush();
+        drawChatLog(w, h, false);
+        drawCursorStack(m);
+    }
+
+    /** Click handling for the 26.2 creative screen (tabs/pages/grid/hotbar). */
+    private void frameInputCreative(double[] m, boolean leftClick, boolean rightClick) {
+        if (!leftClick && !rightClick) return;
+        // tab clicks (the selected tab pops 2px up, accept its extra band)
+        float px = panelRect[0], py = panelRect[1];
+        float tabsY = creativeTabsTop(py);
+        for (int i = 0; i < CREATIVE_TABS.length; i++) {
+            float tx = creativeTabX(px, i);
+            if (leftClick && m[0] >= tx && m[0] < tx + creativeTabW()
+                    && m[1] >= tabsY - 2 && m[1] < tabsY + creativeTabH() + 2) {
+                if (creativeCat != i) {
+                    creativeCat = i;
+                    creativePage = 0;
+                    uiClick();
+                }
+                return;
+            }
+        }
+        // page arrows (rects come from the draw pass, same as the slots)
+        if (leftClick && palettePrevRect != null && inRect(palettePrevRect, m)
+                && creativePage > 0) {
+            creativePage--;
+            uiClick();
+            return;
+        }
+        if (leftClick && paletteNextRect != null && inRect(paletteNextRect, m)
+                && creativePage < creativeCategoryPages() - 1) {
+            creativePage++;
+            uiClick();
+            return;
+        }
+        for (SlotHit s : slotHits) {
+            if (!s.contains(m[0], m[1])) continue;
+            if (s.kind == SLOT_CREATIVE_GRID) {
+                clickCreativeGrid(s.index, leftClick, rightClick);
+            } else {
+                clickSlot(s.kind, s.index, leftClick);
+            }
+            return;
+        }
+    }
+
+    /**
+     * Creative grid click: empty cursor + left puts a full stack (64, or 1
+     * for non-stackable items) on the cursor; empty cursor + right drops it
+     * straight into the first free hotbar slot; a busy cursor is returned
+     * to the inventory (never lost, never duplicated).
+     */
+    private void clickCreativeGrid(int index, boolean leftClick, boolean rightClick) {
+        List<Integer> cat = creativeCats.get(Math.min(creativeCat, creativeCats.size() - 1));
+        int idx = creativePage * CREATIVE_PER_PAGE + index;
+        if (idx < 0 || idx >= cat.size()) return;
+        int id = cat.get(idx);
+        if (heldStack.isEmpty()) {
+            if (rightClick) {
+                for (int i = 0; i < 9; i++) {
+                    if (inv.slots[i].isEmpty()) {
+                        inv.set(i, new ItemStack(id, Items.maxStack(id)));
+                        VanillaData.onItemObtained(id, Items.maxStack(id));
+                        sound.playSelf(SoundManager.Channel.UI, "click", 0.4f);
+                        return;
+                    }
+                }
+                toast("Hotbar full");
+                return;
+            }
+            heldStack = new ItemStack(id, Items.maxStack(id));
+            VanillaData.onItemObtained(id, heldStack.count);
+            sound.playSelf(SoundManager.Channel.UI, "click", 0.4f);
+        } else {
+            int left = inv.add(heldStack.id, heldStack.count);
+            if (left > 0) spawnItemStackDrop(heldStack.id, left);
+            heldStack = ItemStack.EMPTY;
+        }
+    }
+
+    // =========================================================================
+    // ---- 26.2: enchanting table --------------------------------------------
+    // =========================================================================
+
+    /** Max level offered by the bookshelves: 0-7 -> I, 8-14 -> II, 15+ -> III. */
+    private int enchantMaxLevel() {
+        return enchantShelves >= 15 ? 3 : enchantShelves >= 8 ? 2 : 1;
+    }
+
+    /** Enchant id an item can take (swords/tools/armor/bow), 0 = none. */
+    private static int enchantTargetFor(int id) {
+        Items.ToolType tt = Items.toolType(id);
+        switch (tt) {
+            case SWORD: return ItemStack.ENCH_SHARPNESS;
+            case PICKAXE: case AXE: case SHOVEL: case HOE:
+                return ItemStack.ENCH_EFFICIENCY;
+            case BOW: return ItemStack.ENCH_UNBREAKING;
+            default: return Items.isArmor(id) ? ItemStack.ENCH_PROTECTION : 0;
+        }
+    }
+
+    private boolean enchantOptionEnabled(int level) {
+        ItemStack it = enchantItem;
+        if (it.isEmpty() || enchantTargetFor(it.id) == 0) return false;
+        if (level > enchantMaxLevel()) return false;
+        if (!vitals.canAffordLevels(level)) return false;
+        return inv.countOf(Items.LAPIS) >= 1;
+    }
+
+    private void drawEnchantScreen(int w, int h) {
+        double[] m = mouseGui();
+        slotHits.clear();
+        float pw = PANEL_W, ph = 166;
+        float px = (w - pw) / 2;
+        float py = (h - ph) / 2;
+        drawPanel(px, py, pw, ph);
+        ui.text(px + 8, py + 6, "Enchant", 1.0f, 0.40f, 0.40f, 0.42f, 1);
+        ui.text(px + 8, py + 18, "Bookshelves: " + enchantShelves
+                + " (max level " + enchantMaxLevel() + ")", 0.8f, 0.30f, 0.30f, 0.34f, 1);
+        ui.flush();
+
+        // item slot (left)
+        float ix = px + 20, iy = py + 44;
+        drawSlotBacking(ix, iy);
+        slotHits.add(new SlotHit(SLOT_ENCHANT_ITEM, 0, ix, iy, SLOT));
+        drawSlotItem(ix, iy, enchantItem, m);
+        ui.text(px + 12, iy + SLOT + 6, "Lapis: " + inv.countOf(Items.LAPIS),
+                0.8f, 0.30f, 0.30f, 0.34f, 1);
+        ui.text(px + 12, iy + SLOT + 16, "Levels: " + vitals.level,
+                0.8f, 0.30f, 0.30f, 0.34f, 1);
+        ui.flush();
+
+        // up to three option buttons (right side)
+        enchantOptionRects.clear();
+        for (int lvl = 1; lvl <= 3; lvl++) {
+            float bx = px + 58, by = py + 34 + (lvl - 1) * 34;
+            enchantOptionRects.add(new float[] {bx, by, 112, 26, lvl});
+            String label = "Level " + romanNum(lvl) + " (" + lvl + " lvl+1 lapis)";
+            miniButton(ui, new float[] {bx, by, 112, 26}, label, enchantOptionEnabled(lvl));
+        }
+        ui.flush();
+        drawChatLog(w, h, false);
+        drawCursorStack(m);
+    }
+
+    private void frameInputEnchant(double[] m, boolean leftClick) {
+        if (leftClick) {
+            for (float[] r : enchantOptionRects) {
+                if (inRect(r, m)) {
+                    doEnchant((int) r[4]);
+                    return;
+                }
+            }
+        }
+        for (SlotHit s : slotHits) {
+            if (!s.contains(m[0], m[1])) continue;
+            clickSlot(s.kind, s.index, leftClick);
+            return;
+        }
+    }
+
+    /** Applies one enchant level: spends XP + 1 lapis, enchants the item. */
+    private void doEnchant(int level) {
+        ItemStack it = enchantItem;
+        int ench = it.isEmpty() ? 0 : enchantTargetFor(it.id);
+        if (ench == 0) {
+            toast("Put an enchantable tool, weapon, armor or bow in the slot");
+            return;
+        }
+        if (level > enchantMaxLevel()) {
+            toast("Needs more bookshelves (have " + enchantShelves + ")");
+            return;
+        }
+        if (!vitals.canAffordLevels(level)) {
+            toast("Not enough XP levels (need " + level + ")");
+            return;
+        }
+        if (inv.countOf(Items.LAPIS) < 1) {
+            toast("Needs 1 Lapis Lazuli");
+            return;
+        }
+        vitals.spendLevels(level);
+        consumeOne(Items.LAPIS);
+        enchantItem = it.withEnchant(ench, level);
+        sound.playSelf(SoundManager.Channel.UI, "level_up", 0.8f);
+        toast("Enchanted: " + enchName(ench) + " " + romanNum(level));
+    }
+
+    // =========================================================================
+    // ---- 26.2: brewing stand ------------------------------------------------
+    // =========================================================================
+
+    /**
+     * Potion produced from an ingredient id (AIR = nothing). The brewing
+     * recipes reuse existing ingredient id constants (no new item assets):
+     * Sugar -> Speed, Gold Ingot -> Strength, Apple -> Regeneration,
+     * Carrot -> Night Vision, Flint -> Fire Resistance.
+     */
+    private static int brewResultFor(int ingredient) {
+        if (ingredient == Items.SUGAR) return Items.POTION_SPEED;
+        if (ingredient == Items.GOLD_INGOT) return Items.POTION_STRENGTH;
+        if (ingredient == Items.APPLE) return Items.POTION_REGEN;
+        if (ingredient == Items.CARROT) return Items.POTION_NIGHT_VISION;
+        if (ingredient == Items.FLINT) return Items.POTION_FIRE_RES;
+        return Block.AIR;
+    }
+
+    /**
+     * Advances the brewing operation (~10 s per op). Runs ONLY while the
+     * brewing screen is open (called from the UI update path in update()).
+     * One ingredient converts every water bottle at once; fuel is redstone
+     * and one dust funds two operations.
+     */
+    private void tickBrewing(float dt) {
+        int result = brewIngredient.isEmpty() ? Block.AIR
+                : brewResultFor(brewIngredient.id);
+        boolean anyWater = false;
+        for (ItemStack b : brewBottles) {
+            if (!b.isEmpty() && b.id == Items.POTION_WATER) {
+                anyWater = true;
+                break;
+            }
+        }
+        if (brewProgress <= 0) {
+            if (result == Block.AIR || !anyWater) return;
+            if (brewFuelOps <= 0) {
+                if (brewFuel.isEmpty() || brewFuel.id != Items.REDSTONE) return;
+                brewFuelOps = 2;
+                brewFuel = brewFuel.count > 1
+                        ? brewFuel.withCount(brewFuel.count - 1) : ItemStack.EMPTY;
+            }
+            brewProgress = 1e-4f;   // operation starts
+            return;
+        }
+        brewProgress += dt / 10f;
+        if (brewProgress >= 1f) {
+            brewProgress = 0;
+            brewFuelOps = Math.max(0, brewFuelOps - 1);
+            for (int i = 0; i < brewBottles.length; i++) {
+                ItemStack b = brewBottles[i];
+                if (!b.isEmpty() && b.id == Items.POTION_WATER) {
+                    brewBottles[i] = new ItemStack(result, 1);
+                }
+            }
+            brewIngredient = brewIngredient.count > 1
+                    ? brewIngredient.withCount(brewIngredient.count - 1) : ItemStack.EMPTY;
+            sound.playSelf(SoundManager.Channel.PLAYERS, "bubble", 0.5f);
+        }
+    }
+
+    private void drawBrewingScreen(int w, int h) {
+        double[] m = mouseGui();
+        slotHits.clear();
+        float pw = PANEL_W, ph = 166;
+        float px = (w - pw) / 2;
+        float py = (h - ph) / 2;
+        drawPanel(px, py, pw, ph);
+        ui.text(px + 8, py + 6, "Brewing", 1.0f, 0.40f, 0.40f, 0.42f, 1);
+        ui.flush();
+
+        // ingredient slot (top center)
+        float gx = px + 79, gy = py + 14;
+        drawSlotBacking(gx, gy);
+        slotHits.add(new SlotHit(SLOT_BREW_INGREDIENT, 0, gx, gy, SLOT));
+        drawSlotItem(gx, gy, brewIngredient, m);
+
+        // fuel slot (left, redstone = 2 operations each)
+        float ffx = px + 30, ffy = py + 57;
+        drawSlotBacking(ffx, ffy);
+        slotHits.add(new SlotHit(SLOT_BREW_FUEL, 0, ffx, ffy, SLOT));
+        drawSlotItem(ffx, ffy, brewFuel, m);
+        ui.text(px + 10, ffy - 10, "Fuel: Redstone (2 ops)",
+                0.65f, 0.35f, 0.35f, 0.38f, 1);
+
+        // vertical progress arrow + bubbles
+        float ax = gx + 7;
+        if (brewProgress > 0.01f) {
+            ui.quad(ax, gy + SLOT + 3, 4, 16 * Math.min(1f, brewProgress),
+                    1, 1, 1, 0.9f);
+        } else {
+            ui.quad(ax, gy + SLOT + 3, 4, 16, 0.25f, 0.25f, 0.27f, 0.8f);
+        }
+        int bubbles = (int) (brewProgress * 6.999f);
+        for (int i = 0; i < 6; i++) {
+            float bubY = gy + SLOT + 17 - i * 3;
+            ui.quad(ax - 8, bubY, 3, 2,
+                    i < bubbles ? 0.55f : 0.30f,
+                    i < bubbles ? 0.75f : 0.30f,
+                    i < bubbles ? 0.95f : 0.32f, 0.9f);
+        }
+        ui.flush();
+
+        // three bottle slots (bottom row)
+        for (int i = 0; i < 3; i++) {
+            float bx = px + 57 + i * 22, by = py + 57;
+            drawSlotBacking(bx, by);
+            slotHits.add(new SlotHit(SLOT_BREW_BOTTLE, i, bx, by, SLOT));
+            drawSlotItem(bx, by, brewBottles[i], m);
+        }
+        ui.flush();
+        drawInventoryBottom(w, h, px, py, px + 8, true, m);
+        drawCursorStack(m);
+    }
+
+    private void frameInputBrewing(double[] m, boolean leftClick, boolean rightClick) {
+        for (SlotHit s : slotHits) {
+            if (!s.contains(m[0], m[1])) continue;
+            clickSlot(s.kind, s.index, leftClick);
+            return;
+        }
+    }
+
+    // =========================================================================
+    // ---- 26.2: villager trading --------------------------------------------
+    // =========================================================================
+
+    private void drawTradeScreen(int w, int h) {
+        double[] m = mouseGui();
+        slotHits.clear();
+        float pw = PANEL_W, ph = 166;
+        float px = (w - pw) / 2;
+        float py = (h - ph) / 2;
+        drawPanel(px, py, pw, ph);
+        ui.text(px + 8, py + 6, "Villager Trades", 1.0f, 0.40f, 0.40f, 0.42f, 1);
+        ui.flush();
+
+        tradeRowRects.clear();
+        if (tradeMob == null || tradeMob.dying || tradeMob.dead) {
+            ui.textCentered(py + 80, "The villager wandered off...", 0.9f,
+                    0.5f, 0.3f, 0.3f, 1);
+            ui.flush();
+            drawCursorStack(m);
+            return;
+        }
+        List<int[]> trades = tradeMob.trades();
+        int visible = Math.min(trades.size(), 4);
+        for (int i = 0; i < visible; i++) {
+            int[] t = trades.get(i);
+            float ry = py + 22 + i * 28;
+            boolean can = inv.countOf((byte) t[0]) >= t[1];
+            ui.quad(px + 6, ry, pw - 12, 24, can ? 0.16f : 0.22f,
+                    can ? 0.20f : 0.22f, can ? 0.28f : 0.23f, 0.95f);
+            drawItemIcon(px + 10, ry + 4, 16, (byte) t[0]);
+            ui.text(px + 28, ry + 8, "x" + t[1] + " " + Items.nameOf((byte) t[0]),
+                    0.8f, can ? 1f : 0.6f, can ? 1f : 0.6f, can ? 1f : 0.62f, 0.95f);
+            ui.text(px + 86, ry + 8, "->", 0.9f, 0.8f, 0.8f, 0.55f, 1);
+            drawItemIcon(px + 108, ry + 4, 16, (byte) t[2]);
+            ui.text(px + 126, ry + 8, "x" + t[3] + " " + Items.nameOf((byte) t[2]),
+                    0.8f, 1, 1, 1, 0.95f);
+            tradeRowRects.add(new float[] {px + 6, ry, pw - 12, 24, i});
+        }
+        ui.flush();
+        drawChatLog(w, h, false);
+        drawCursorStack(m);
+    }
+
+    private void frameInputTrade(double[] m, boolean leftClick) {
+        if (!leftClick) return;
+        for (float[] r : tradeRowRects) {
+            if (inRect(r, m)) {
+                doTrade((int) r[4]);
+                return;
+            }
+        }
+    }
+
+    /** Exchanges one trade row: give items out of the inventory, get in. */
+    private void doTrade(int row) {
+        if (tradeMob == null) return;
+        List<int[]> trades = tradeMob.trades();
+        if (row < 0 || row >= trades.size()) return;
+        int[] t = trades.get(row);
+        int giveId = t[0], getId = t[2];
+        if (inv.countOf(giveId) < t[1]) {
+            toast("Missing " + t[1] + " x " + Items.nameOf(giveId));
+            return;
+        }
+        consumeById(giveId, t[1]);
+        int left = inv.add(getId, t[3]);
+        if (left > 0) spawnItemStackDrop(getId, left);
+        VanillaData.onItemObtained(getId, t[3] - left);
+        sound.playSelf(SoundManager.Channel.UI, "orb", 0.5f);
+    }
+
+    /** Removes n items of the id from anywhere in the inventory. */
+    private void consumeById(int id, int n) {
+        for (int i = 0; i < inv.slots.length && n > 0; i++) {
+            ItemStack s = inv.slots[i];
+            if (s.isEmpty() || s.id != id) continue;
+            int take = Math.min(n, s.count);
+            inv.consume(i, take);
+            n -= take;
+        }
+    }
+
+    // =========================================================================
+    // ---- 26.2: recipe book (crafting table + furnace) -----------------------
+    // =========================================================================
+
+    /**
+     * True when the player owns at least one item of every ingredient group.
+     * alpha 0.2.6: cached per view index and refreshed when the inventory
+     * changes or every 0.75 s while the book is open (was re-scanned per
+     * row per frame), and the id is passed unmasked (the old (byte) cast
+     * made high ids like raw copper 249 read as -7 and never match).
+     */
+    private final Map<Integer, Boolean> bookCraftableCache = new HashMap<>();
+    private float bookCraftRefresh = 0;
+    private int bookInvStamp = -1;
+
+    private boolean recipeCraftable(Crafting.RecipeView rv) {
+        for (Set<Integer> alts : rv.groups) {
+            boolean have = false;
+            for (int iid : alts) {
+                if (inv.countOf(iid) > 0) {
+                    have = true;
+                    break;
+                }
+            }
+            if (!have) return false;
+        }
+        return true;
+    }
+
+    /** Cached craftable flag for row {@code idx} ( invalidated on change). */
+    private boolean recipeCraftableCached(int idx, Crafting.RecipeView rv) {
+        // refresh the whole cache when the inventory revision changed or
+        // a little time passed (crafted / picked up while the book is open)
+        if (bookInvStamp != inv.revision() || bookCraftRefresh <= 0f) {
+            bookCraftableCache.clear();
+            bookInvStamp = inv.revision();
+            bookCraftRefresh = 0.75f;
+        }
+        return bookCraftableCache.computeIfAbsent(idx, k -> recipeCraftable(rv));
+    }
+
+    /** Toggles the recipe book, snapshotting the grid/input it will restore. */
+    private void toggleRecipeBook() {
+        if (recipeBookOpen) {
+            closeRecipeBook();
+            return;
+        }
+        recipeBookOpen = true;
+        recipeBookScroll = 0;
+        if (containerType == CONTAINER_FURNACE) {
+            bookFurnaceSave = openFurnace != null && openFurnace.input != null
+                    ? openFurnace.input : ItemStack.EMPTY;
+            bookGridSave = null;
+        } else {
+            bookGridSave = new ItemStack[craftGrid3.length];
+            for (int i = 0; i < craftGrid3.length; i++) {
+                bookGridSave[i] = craftGrid3[i].isEmpty() ? ItemStack.EMPTY : craftGrid3[i];
+            }
+            bookFurnaceSave = null;
+        }
+    }
+
+    /**
+     * Closes the book: the auto-filled items return to the inventory and the
+     * grid/input captured when the book opened is restored ("close restores
+     * the grid").
+     */
+    private void closeRecipeBook() {
+        recipeBookOpen = false;
+        if (bookGridSave != null) {
+            // return whatever the fill moved into the 3x3 grid
+            for (int i = 0; i < craftGrid3.length; i++) {
+                ItemStack s = craftGrid3[i];
+                if (!s.isEmpty()) {
+                    int left = inv.add(s.id, s.count);
+                    if (left > 0) spawnItemStackDrop(s.id, left);
+                }
+                craftGrid3[i] = bookGridSave[i] == null ? ItemStack.EMPTY : bookGridSave[i];
+            }
+            bookGridSave = null;
+        }
+        if (openFurnace != null && bookFurnaceSave != null) {
+            ItemStack cur = openFurnace.input;
+            if (cur != null && !cur.isEmpty()) {
+                int left = inv.add(cur.id, cur.count);
+                if (left > 0) spawnItemStackDrop(cur.id, left);
+            }
+            setSlot(8, 0, bookFurnaceSave);   // keeps LAN clients in sync
+            bookFurnaceSave = null;
+        }
+        updateCraftResult();
+    }
+
+    /**
+     * A recipe row was clicked: crafting -> auto-fill the 3x3 grid (one item
+     * per ingredient group, moved out of the inventory) or red flash + toast
+     * listing the missing ingredients; furnace -> put the input into the
+     * input slot.
+     */
+    private void clickRecipeRow(int index) {
+        List<Crafting.RecipeView> views = Crafting.allViews();
+        if (index < 0 || index >= views.size()) return;
+        Crafting.RecipeView rv = views.get(index);
+        if (containerType == CONTAINER_FURNACE) {
+            if (rv.groups.isEmpty() || openFurnace == null) return;
+            int inputId = firstOwnedId(rv.groups.get(0));
+            if (inputId == Block.AIR) {
+                recipeBookFlash = 0.6f;
+                toast("Missing: " + groupName(rv.groups.get(0)));
+                return;
+            }
+            ItemStack cur = openFurnace.input;
+            if (cur != null && !cur.isEmpty()) {
+                int left = inv.add(cur.id, cur.count);
+                if (left > 0) spawnItemStackDrop(cur.id, left);
+            }
+            consumeById(inputId, 1);
+            setSlot(8, 0, new ItemStack(inputId, 1));   // keeps LAN clients in sync
+            sound.playSelf(SoundManager.Channel.UI, "click", 0.4f);
+            return;
+        }
+        // crafting table: check every group for an owned item first
+        List<Integer> picks = new ArrayList<>();
+        List<String> missing = new ArrayList<>();
+        for (Set<Integer> alts : rv.groups) {
+            int pick = firstOwnedId(alts);
+            if (pick == Block.AIR) missing.add(groupName(alts));
+            else picks.add(pick);
+        }
+        if (!missing.isEmpty()) {
+            recipeBookFlash = 0.6f;
+            toast("Missing: " + String.join(", ", missing));
+            return;
+        }
+        // return the current grid contents, then move one item per group in
+        for (int i = 0; i < craftGrid3.length; i++) {
+            ItemStack s = craftGrid3[i];
+            if (!s.isEmpty()) {
+                int left = inv.add(s.id, s.count);
+                if (left > 0) spawnItemStackDrop(s.id, left);
+                craftGrid3[i] = ItemStack.EMPTY;
+            }
+        }
+        for (int i = 0; i < picks.size() && i < craftGrid3.length; i++) {
+            consumeById(picks.get(i), 1);
+            craftGrid3[i] = new ItemStack(picks.get(i), 1);
+        }
+        updateCraftResult();
+        sound.playSelf(SoundManager.Channel.UI, "click", 0.5f);
+    }
+
+    /** First id of an alternative ingredient group the player owns, or AIR. */
+    private int firstOwnedId(Set<Integer> alts) {
+        for (int iid : alts) {
+            if (inv.countOf(iid) > 0) return iid;
+        }
+        return Block.AIR;
+    }
+
+    /** Readable name of an ingredient group ("Planks/Birch Planks"). */
+    private String groupName(Set<Integer> alts) {
+        StringBuilder sb = new StringBuilder();
+        for (int iid : alts) {
+            if (sb.length() > 0) sb.append("/");
+            sb.append(Items.nameOf((byte) iid));
+        }
+        return sb.length() > 34 ? sb.substring(0, 34) : sb.toString();
+    }
+
+    // =========================================================================
+    // ---- 26.2: potion drinking ----------------------------------------------
+    // =========================================================================
+
+    /**
+     * Drinks the held potion: applies the effect, consumes the dose and
+     * returns the glass bottle to the inventory (drops it when full).
+     */
+    private void drinkPotion() {
+        ItemStack held = inv.held();
+        if (held.isEmpty() || !Items.isPotion(held.id)) return;
+        vitals.applyPotion(held.id);
+        anim.triggerSwing();
+        sound.playSelf(SoundManager.Channel.PLAYERS, "drink", 0.9f);
+        sound.playSelf(SoundManager.Channel.PLAYERS, "burp", 0.7f);
+        if (gameMode.consumesBlocks) {
+            inv.consume(inv.selected, 1);
+            int left = inv.add(Items.GLASS_BOTTLE, 1);
+            if (left > 0) spawnItemStackDrop(Items.GLASS_BOTTLE, left);
+        }
+        toast("Drank " + Items.nameOf(held.id));
+    }
+
+    // =========================================================================
+    // ---- 26.2: shared small helpers ----------------------------------------
+    // =========================================================================
+
+    /** Roman numeral for enchant levels (I/II/III, digits beyond). */
+    private static String romanNum(int n) {
+        return switch (n) {
+            case 1 -> "I";
+            case 2 -> "II";
+            case 3 -> "III";
+            default -> String.valueOf(n);
+        };
+    }
+
+    /** Enchantment display name for a stored enchant id. */
+    private static String enchName(int enchantId) {
+        return switch (enchantId) {
+            case ItemStack.ENCH_SHARPNESS -> "Sharpness";
+            case ItemStack.ENCH_EFFICIENCY -> "Efficiency";
+            case ItemStack.ENCH_PROTECTION -> "Protection";
+            case ItemStack.ENCH_UNBREAKING -> "Unbreaking";
+            default -> "Enchanted";
+        };
     }
 
     // ---- Menu screens (title / create / multiplayer / options) ----------------
@@ -6732,84 +9926,53 @@ public final class Game {
     }
 
     /**
-     * Classic gray button: black border, light top/left bevel, dark bottom/
-     * right bevel, white pixel text with shadow, bluish hover tint, pressed
-     * offset. Registers its hit rect for click dispatch (GUI units).
+     * Vanilla button drawn from the real button sprites (McUi): grey
+     * textured 9-slice, white label with the bitmap font + color/4 shadow,
+     * highlighted sprite + 0xFFFFA0 label on hover, disabled = grey sprite
+     * + 0xA0A0A0. Registers its hit rect for click dispatch (GUI units).
      */
     private boolean menuButton(UiRenderer ui, float x, float y, float w, float h,
                                String label, boolean enabled, int id) {
         double[] m = mouseGui();
         boolean hover = enabled && m[0] >= x && m[0] < x + w && m[1] >= y && m[1] < y + h;
         boolean pressed = hover && menuPressed(x, y, w, h);
-        float dy = pressed ? 1 : 0;
 
-        // vanilla button sprites: button.png / button_highlighted.png /
-        // button_disabled.png drawn with 9-slice (3 px border)
-        ui.flush();
-        if (!enabled) {
-            ui.nineSlice(SpriteTexture.get("/assets/gui/button_disabled.png"),
-                    x, y, w, h, 1, 0.95f);
-        } else {
-            ui.nineSlice(SpriteTexture.get(hover
-                            ? "/assets/gui/button_highlighted.png"
-                            : "/assets/gui/button.png"),
-                    x, y + dy, w, h, 3, 0.98f);
-        }
-        ui.flush();
-        // label: white with dark shadow (offset 1 GUI px)
-        float tw = ui.textWidth(label, 1.0f);
-        float tx = x + (w - tw) / 2f;
-        float ty = y + h / 2f - 5 + dy;
-        if (enabled) {
-            ui.text(tx + 1, ty + 1, label, 1.0f, 0.14f, 0.14f, 0.16f, 0.9f);
-            ui.text(tx, ty, label, 1.0f, 1f, hover ? 0.95f : 1f, hover ? 0.6f : 1f, 1f);
-        } else {
-            ui.text(tx + 1, ty + 1, label, 1.0f, 0.20f, 0.20f, 0.22f, 0.7f);
-            ui.text(tx, ty, label, 1.0f, 0.62f, 0.63f, 0.66f, 0.85f);
-        }
+        McUi.button(ui, x, y, w, h, label, enabled, hover, pressed);
         if (enabled) {
             menuHits.add(new MenuHit(id, x, y, w, h));
         }
         return hover;
     }
 
-    /** Classic slider: vanilla track sprite + handle, label drawn inside. */
+    /** Classic slider: vanilla track sprite + handle, label drawn inside.
+     *  The knob position is the linear fraction (value-min)/(max-min). */
     private void menuSlider(UiRenderer ui, int id, float x, float y, float w,
                             String label, float min, float max, float value, String valueText) {
-        String text = label + ": " + valueText;
-        ui.flush();
-        ui.nineSlice(SpriteTexture.get("/assets/gui/slider.png"),
-                x, y, w, h_BUTTON, 1, 0.98f);
         float t = (value - min) / (max - min);
-        t = Math.max(0f, Math.min(1f, t));
-        // knob: 8 GUI px wide vanilla handle sprite
-        float kx = x + 1 + (w - 10) * t;
-        ui.nineSlice(SpriteTexture.get("/assets/gui/slider_handle.png"),
-                kx, y, 8, h_BUTTON, 2, 1f);
-        ui.flush();
-        float tw = ui.textWidth(text, 1.0f);
-        ui.text(x + (w - tw) / 2f + 1, y + h_BUTTON / 2f - 4, text, 1.0f, 0.14f, 0.14f, 0.16f, 0.9f);
-        ui.text(x + (w - tw) / 2f, y + h_BUTTON / 2f - 5, text, 1.0f, 1, 1, 1, 0.95f);
+        menuSliderT(ui, id, x, y, w, label, Math.max(0f, Math.min(1f, t)), valueText);
+    }
+
+    /**
+     * Slider with an explicit knob position (0..1) - used by the render
+     * distance slider, whose piecewise mapping (the everyday 2..32 range on
+     * 60% of the track, 32..128 on the rest) would misplace a linear knob.
+     */
+    private void menuSliderT(UiRenderer ui, int id, float x, float y, float w,
+                             String label, float t, String valueText) {
+        double[] m = mouseGui();
+        boolean hover = m[0] >= x && m[0] < x + w && m[1] >= y && m[1] < y + h_BUTTON;
+        McUi.slider(ui, x, y, w, t, label, valueText, hover);
         sliderRects.add(new SliderRect(id, x, y, w, h_BUTTON));
     }
 
-    private static final float h_BUTTON = 20;   // classic button height
+    static final float h_BUTTON = 20;   // classic button height
 
-    /** Classic text input: dark field, white border when focused, caret. */
+    /** Vanilla text input: text_field sprite, white border when focused,
+     *  4px inner padding, grey hint, blinking caret. */
     private void menuInputField(UiRenderer ui, float x, float y, float w, float h,
                                 String content, String hint, boolean focused) {
-        ui.quad(x - 1, y - 1, w + 2, h + 2, 0.62f, 0.62f, 0.62f, 0.9f);
-        ui.quad(x, y, w, h, 0, 0, 0, 0.92f);
-        if (content.isEmpty() && !hint.isEmpty()) {
-            ui.text(x + 4, y + h / 2f - 5, hint, 1.0f, 0.55f, 0.57f, 0.63f, 0.8f);
-        } else {
-            ui.text(x + 4 + 1, y + h / 2f - 5 + 1, content, 1.0f, 0.15f, 0.15f, 0.17f, 0.9f);
-            ui.text(x + 4, y + h / 2f - 5, content, 1.0f, 1, 1, 1, 0.95f);
-        }
-        if (focused && (System.currentTimeMillis() / 500) % 2 == 0) {
-            float cx = x + 6 + ui.textWidth(content, 1.0f);
-            ui.quad(Math.min(cx, x + w - 4), y + 4, 1, h - 8, 1, 1, 1, 0.8f);
-        }
+        boolean cursor = focused && (System.currentTimeMillis() / 500) % 2 == 0;
+        McUi.textField(ui, x, y, w, h, content, hint, focused, cursor);
     }
 
     private void drawMenuScreen(int w, int h) {
@@ -6819,6 +9982,7 @@ public final class Game {
 
         switch (mode) {
             case TITLE -> drawTitleScreen(w, h);
+            case WORLDS -> drawWorldsScreen(w, h);
             case CREATE -> drawCreateScreen(w, h);
             case MULTIPLAYER -> drawMultiplayerScreen(w, h);
             case OPTIONS -> drawOptionsScreen(w, h);
@@ -6828,12 +9992,136 @@ public final class Game {
         ui.flush();
     }
 
-    /** Vanilla blocky MINECRAFT logo sprite, text fallback. */
+    /** Select World screen: vanilla layout (search field + list + 2x4 buttons). */
+    private void drawWorldsScreen(int w, int h) {
+        menuHits.clear();
+        nextMenuId = 1;
+        sliderRects.clear();
+
+        // ---- title + search field (vanilla: title y=8, search y=22) ----
+        ui.textCenteredShadowed(8, "Select World", 1.0f, 1, 1, 1, 1);
+        float searchW = 200;
+        float searchX = (w - searchW) / 2f;
+        menuInputField(ui, searchX, 22, searchW, h_BUTTON,
+                worldsSearch.toString(), "Search worlds...", true);
+        menuHits.add(new MenuHit(7, searchX, 22, searchW, h_BUTTON)); // focus sink
+
+        // ---- scrollable list ----
+        float listW = Math.min(400, w - 24);
+        float x0 = (w - listW) / 2f;
+        float rowH = 52;
+        float listTop = 48;
+        float listBottom = h - 58;
+        int visible = Math.max(1, (int) ((listBottom - listTop) / rowH));
+        worldsVisibleRows = visible;
+        if (worldsScroll > worldView.size() - visible) {
+            worldsScroll = Math.max(0, worldView.size() - visible);
+        }
+        if (worldsScroll < 0) worldsScroll = 0;
+
+        // ---- vanilla list backdrop: dark strip + separator gradients ----
+        ui.flush();
+        SpriteTexture listBg = McAssets.menuListBackground();
+        if (listBg != null) {
+            ui.drawSprite(listBg, 0, listTop - 4, w, listBottom - listTop + 8, 1f);
+        } else {
+            ui.quad(0, listTop - 4, w, listBottom - listTop + 8, 0, 0, 0, 0.5f);
+        }
+        SpriteTexture sepTop = McAssets.headerSeparator();
+        if (sepTop != null) ui.drawSprite(sepTop, 0, listTop - 6, w, 2, 1f);
+        SpriteTexture sepBot = McAssets.footerSeparator();
+        if (sepBot != null) ui.drawSprite(sepBot, 0, listBottom + 4, w, 2, 1f);
+        ui.flush();
+
+        worldRowRects.clear();
+        java.time.format.DateTimeFormatter dfDate =
+                java.time.format.DateTimeFormatter.ofPattern("MMM d, yyyy");
+        java.time.format.DateTimeFormatter dfTime =
+                java.time.format.DateTimeFormatter.ofPattern("HH:mm");
+        Options opts = Options.get();
+        for (int i = 0; i < visible; i++) {
+            int vi = worldsScroll + i;
+            if (vi >= worldView.size()) break;
+            SaveManager.WorldInfo info = worldView.get(vi);
+            int idx = worldList.indexOf(info);           // real index in worldList
+            float ry = listTop + i * rowH;
+
+            // row strip: subtle vanilla list highlight when hovered
+            double[] m = mouseGui();
+            boolean sel = idx == selectedWorld;
+            boolean hover = !sel && m[0] >= x0 && m[0] < x0 + listW
+                    && m[1] >= ry && m[1] < ry + rowH;
+            if (hover) {
+                ui.quad(x0, ry, listW, rowH, 1, 1, 1, 0.06f);
+            }
+            // 48x48 world thumbnail generated from the world's own seed terrain
+            int thumb = McAssets.worldThumbnail(info.seed, info.worldType);
+            if (thumb > 0) {
+                ui.drawRawUV(thumb, x0 + 2, ry + 2, 48, 48, 0, 0, 1, 1, 1f);
+            } else {
+                ui.quad(x0 + 2, ry + 2, 48, 48, 0.10f, 0.10f, 0.12f, 0.9f);
+            }
+            if (sel) {
+                // vanilla white selection frame (1px, like the reference)
+                frame(x0, ry, listW, rowH, 1, 1, 1, 1, 0.95f);
+            }
+            String name = worldDisplayName(info);
+            if (name.length() > 36) name = name.substring(0, 36);
+            ui.textShadowed(x0 + 54, ry + 2, name, 1.0f, 1, 1, 1, 1);
+            java.time.ZonedDateTime played = java.time.Instant.ofEpochMilli(info.lastPlayed)
+                    .atZone(java.time.ZoneId.systemDefault());
+            String line2 = "(" + dfDate.format(played) + ", " + dfTime.format(played) + ")";
+            ui.textShadowed(x0 + 54, ry + 12, line2, 1.0f, 0.63f, 0.63f, 0.63f, 1);
+            String mode = info.creative ? "Creative" : "Survival";
+            String line3 = "GameMode: " + mode + ", Cheats: "
+                    + (opts.allowCheats() ? "ON" : "OFF");
+            ui.textShadowed(x0 + 54, ry + 22, line3, 1.0f, 0.63f, 0.63f, 0.63f, 1);
+            String line4 = "AtlasCraft " + VERSION_LABEL + " world";
+            ui.textShadowed(x0 + 54, ry + 32, line4, 1.0f, 0.63f, 0.63f, 0.63f, 1);
+
+            worldRowRects.add(new float[] {x0, ry, listW, rowH});
+            menuHits.add(new MenuHit(100 + idx, x0, ry, listW, rowH));
+        }
+        if (worldView.isEmpty()) {
+            ui.textCenteredShadowed(listTop + rowH, worldsSearch.length() == 0
+                            ? "No saved worlds yet - create one below!"
+                            : "No worlds match \"" + worldsSearch + "\"",
+                    1.0f, 0.63f, 0.63f, 0.63f, 1);
+        }
+
+        // scrollbar (only when the filtered list overflows)
+        if (worldView.size() > visible) {
+            McUi.scroller(ui, x0 + listW + 2, listTop, 6, visible * rowH,
+                    worldView.size(), visible, worldsScroll);
+        }
+
+        // ---- bottom button rows (vanilla 150/74 grid) ----
+        float bw = 150, bh = h_BUTTON, gap = 4;
+        float x = (w - bw * 2 - gap) / 2f;
+        boolean haveSel = selectedWorld >= 0 && selectedWorld < worldList.size();
+        float y = h - 52;
+        menuButton(ui, x, y, bw, bh, "Play Selected World", haveSel, 1);
+        menuButton(ui, x + bw + gap, y, bw, bh, "Create New World", true, 2);
+        y += bh + gap;
+        float qw = (bw * 2 + gap - 3 * gap) / 4f;   // 4 buttons of ~74 px
+        menuButton(ui, x, y, qw, bh, "Edit", false, 8);
+        menuButton(ui, x + qw + gap, y, qw, bh,
+                deleteArmed ? "Sure?" : "Delete", haveSel, 3);
+        menuButton(ui, x + 2 * (qw + gap), y, qw, bh, "Re-Create", haveSel, 6);
+        menuButton(ui, x + 3 * (qw + gap), y, qw, bh, "Back", true, 4);
+        ui.flush();
+    }
+
+    /** Brand string used by the title footer and the world list rows
+     *  (alpha 0.2.6: unified with Config.VERSION). */
+    private static final String VERSION_LABEL = "alpha 0.2.6";
+
+    /** Vanilla blocky MINECRAFT-style logo sprite, text fallback. */
     private void drawLogo(int w) {
-        if (sTitle == null) sTitle = SpriteTexture.get("/assets/gui/title_logo.png");
+        if (sTitle == null) sTitle = McAssets.titleLogo();
         if (sTitle != null) {
             float lw = Math.min(274, w - 20);
-            float lh = lw * sTitle.height / sTitle.width;   // 1024x256 = 4:1
+            float lh = lw * sTitle.height / sTitle.width;   // 1280x256 = 5:1
             ui.flush();
             ui.drawSprite(sTitle, (w - lw) / 2f, 20, lw, lh, 1f);
             ui.flush();
@@ -6852,11 +10140,14 @@ public final class Game {
     }
 
     private void drawTitleScreen(int w, int h) {
+        menuHits.clear();
+        nextMenuId = 1;
+        sliderRects.clear();
         drawLogo(w);
 
-        // yellow splash text: rotated, pulsing, anchored to the logo's
-        // bottom-right corner like the classic menu (it used to be centered
-        // on the screen edge and cut straight through the middle letters).
+        // yellow splash text: rotated ~-20°, pulsing, anchored to the logo's
+        // bottom-right corner like the classic menu; vanilla yellow 0xFFFF00
+        // with the classic color/4 shadow.
         float pulse = 1.0f + 0.06f * (float) Math.sin(simSeconds * 5.0);
         float angle = -20f + 2.5f * (float) Math.sin(simSeconds * 0.9);
         float logoW = Math.min(274, w - 20);           // matches drawLogo()
@@ -6865,119 +10156,127 @@ public final class Game {
         float sy = 62;
         float rawW = ui.textWidth(splash, 1.0f);
         float sc = Math.min(1.4f * pulse, Math.max(0.8f, (w - 6 - sx) / rawW));
-        ui.textRotated(sx, sy, splash, sc, angle,
-                1.0f, 1.0f, 0.16f, 1.0f);
+        ui.textRotated(sx + 1, sy + 1, splash, sc, angle,
+                0.25f, 0.25f, 0.0f, 1.0f);
+        ui.textRotated(sx, sy, splash, sc, angle, 1.0f, 1.0f, 0.0f, 1.0f);
         ui.flush();
 
-        // main menu buttons (classic: 200 x 20, gap 4). They start below the
-        // logo sprite (bottom + 12) and otherwise sit vertically centered -
-        // on 240-high GUI screens the centered stack used to run into the
-        // logo sprite's lower half.
+        // main menu button stack (vanilla): 200x20 buttons, 24 px row spacing,
+        // starting at height/4 + 48 like the original title screen.
         float bw = 200, bh = h_BUTTON, gap = 4;
         float x = (w - bw) / 2f;
-        float y = Math.max(h / 2f - 50, 20 + logoH + 12);
+        float y = Math.min(Math.max(h / 4f + 48, 20 + logoH + 8),
+                h - 4 * (bh + gap) - 12);
         // explicit ids: the disabled "Realms" button must NOT consume an id
         // (the old implicit overload shifted Options/Quit to ids 4/5 while the
         // input handler still expected 3/4, so clicking "Options..." quit the game)
         menuButton(ui, x, y, bw, bh, "Singleplayer", true, 1);
         menuButton(ui, x, y + (bh + gap), bw, bh, "Multiplayer", true, 2);
-        menuButton(ui, x, y + 2 * (bh + gap), bw, bh, "Realms", false, 5);
+        menuButton(ui, x, y + 2 * (bh + gap), bw, bh, "Minecraft Realms", false, 5);
         float y4 = y + 3 * (bh + gap);
         menuButton(ui, x, y4, 98, bh, "Options...", true, 3);
         menuButton(ui, x + 102, y4, 98, bh, "Quit Game", true, 4);
 
-        // footer strings (classic layout)
-        String left = "AtlasCraft 2.6";
-        ui.text(4, h - 12, left, 1.0f, 0, 0, 0, 0.6f);
-        ui.text(3, h - 13, left, 1.0f, 1, 1, 1, 0.8f);
-        String right = "Not affiliated with Mojang or Microsoft";
-        float rw = ui.textWidth(right, 1.0f);
-        ui.text(w - rw - 3, h - 13, right, 1.0f, 1, 1, 1, 0.8f);
+        // two 20x20 icon buttons left of the Options row (vanilla layout:
+        // accessibility at w/2-148, language globe at w/2-124, 4 px gaps)
+        float iax = Math.max(2, w / 2f - 148);
+        float igx = Math.max(24, w / 2f - 124);
+        menuButton(ui, iax, y4, 20, bh, "", true, 6);
+        menuButton(ui, igx, y4, 20, bh, "", true, 7);
+        ui.flush();
+        McAssets.drawAccessibility(ui, iax + 10, y4 + 10);
+        McAssets.drawGlobe(ui, igx + 10, y4 + 10);
+        ui.flush();
+
+        // footer strings (classic layout, vanilla white + shadow)
+        ui.textShadowed(2, h - 13, "AtlasCraft " + VERSION_LABEL, 1.0f, 1, 1, 1, 1);
+        String right = "Copyright AtlasCraft Team. Do not distribute!";
+        ui.textShadowed(w - ui.textWidth(right, 1.0f) - 2, h - 13, right,
+                1.0f, 1, 1, 1, 1);
         ui.flush();
     }
 
     private void drawCreateScreen(int w, int h) {
-        // Everything on this screen is stacked with a measured vertical
-        // budget (~230 GUI px) and the stack is centered vertically, so all
-        // buttons stay on screen at every GUI scale. "Load Last Save" and
-        // "Back" share one row; the old layout pushed "Back" off the bottom
-        // of 240-high GUI screens.
-        float bw = 300, bh = h_BUTTON;
+        menuHits.clear();
+        nextMenuId = 1;
+        sliderRects.clear();
+
+        // ---- vanilla tab header: Game | World | More on a dark band ----
+        String[] tabs = {"Game", "World", "More"};
+        float tabW = 100, tabH = 20;
+        float tabsX = (w - tabs.length * tabW) / 2f;
+        for (int i = 0; i < tabs.length; i++) {
+            double[] m = mouseGui();
+            boolean hover = m[0] >= tabsX + i * tabW && m[0] < tabsX + (i + 1) * tabW
+                    && m[1] >= 2 && m[1] < 2 + tabH;
+            McUi.tab(ui, tabsX + i * tabW, 2, tabW, tabH, tabs[i],
+                    createTab == i, hover);
+            menuHits.add(new MenuHit(20 + i, tabsX + i * tabW, 2, tabW, tabH));
+        }
+        McUi.tabHeaderBand(ui, 2 + tabH, 10, w);
+
+        float bw = 310, bh = h_BUTTON;
         float x = (w - bw) / 2f;
+        boolean flat = WorldGen.TYPE_FLAT.equals(createWorldType);
+        // content rows: 24 px rhythm below the band, bottom row above the edge
+        float contentTop = 2 + tabH + 14;
+        float y = contentTop;
 
-        boolean tall = h >= 320;
-        float titleY;
-        if (tall) {
-            titleY = h * 0.10f;
-            ui.textCentered(titleY + 1, "Create New World", 2.0f, 0, 0, 0, 0.7f);
-            ui.textCentered(titleY, "Create New World", 2.0f, 1, 1, 1, 0.95f);
+        createNameRect = null;
+        createSeedRect = null;
+
+        if (createTab == 0) {
+            // ---- Game tab: world name + mode / difficulty / commands ----
+            ui.textShadowed(x, y, "World Name", 1.0f, 0xA0 / 255f, 0xA0 / 255f, 0xA0 / 255f, 1);
+            y += 11;
+            menuInputField(ui, x, y, bw, bh, nameInput.toString(),
+                    nameInput.length() == 0 ? "New World" : "", createFocus == 0);
+            createNameRect = new float[] {x, y, bw, bh};
+            y += bh + 4;
+            menuButton(ui, x, y, bw, bh,
+                    "Game Mode: " + (createMode == GameMode.CREATIVE ? "Creative" : "Survival"),
+                    true, 4);
+            y += bh + 4;
+            menuButton(ui, x, y, bw, bh, "Difficulty: " + createDifficulty.label, true, 6);
+            y += bh + 4;
+            menuButton(ui, x, y, bw, bh,
+                    "Allow Commands: " + (Options.get().allowCheats() ? "ON" : "OFF"), true, 13);
+        } else if (createTab == 1) {
+            // ---- World tab: type + seed + structure toggles ----
+            menuButton(ui, x, y, bw, bh,
+                    "World Type: " + (flat ? "Flat" : "Default"), true, 10);
+            y += bh + 4;
+            menuButton(ui, x, y, bw, bh, "Customize", false, 99);
+            y += bh + 4;
+            menuInputField(ui, x, y, bw, bh, seedInput.toString(),
+                    seedInput.length() == 0 ? "Leave blank for a random seed" : "",
+                    createFocus == 1);
+            createSeedRect = new float[] {x, y, bw, bh};
+            y += bh + 4;
+            menuButton(ui, x, y, bw, bh, "Generate Structures: ON", false, 99);
+            y += bh + 4;
+            menuButton(ui, x, y, bw, bh, "Bonus Chest: OFF", false, 99);
         } else {
-            titleY = 8;
-            ui.textCentered(titleY + 1, "Create New World", 1.6f, 0, 0, 0, 0.7f);
-            ui.textCentered(titleY, "Create New World", 1.6f, 1, 1, 1, 0.95f);
+            // ---- More tab: vanilla-minimal extras (existing callbacks) ----
+            menuButton(ui, x, y, bw, bh,
+                    "Allow Commands: " + (Options.get().allowCheats() ? "ON" : "OFF"), true, 13);
+            y += bh + 4;
+            menuButton(ui, x, y, bw, bh, "Difficulty: " + createDifficulty.label, true, 6);
+            y += bh + 4;
+            menuButton(ui, x, y, bw, bh, "Load Last Save", SaveManager.saveExists(), 2);
+            y += bh + 4;
+            menuButton(ui, x, y, bw, bh, "Saved Worlds", true, 12);
         }
-        // measured stack height: labels+fields (2x30) + mode row (30) +
-        // difficulty row (30) + hint (13) + create (24) + bottom row (24)
-        float stackH = 212;
-        float y = Math.max(titleY + (tall ? 34 : 20),
-                (h - stackH) / 2f);
 
-        // ---- world name (REQUIRED) -------------------------------------------
-        ui.text(x, y, "World Name (required)", 1.0f, 0.9f, 0.9f, 0.9f, 0.95f);
-        y += 12;
-        menuInputField(ui, x, y, bw, bh, nameInput.toString(),
-                nameInput.length() == 0 ? "My World" : "", createFocus == 0);
-        createNameRect = new float[] {x, y, bw, bh};
-        y += bh + 6;
-
-        // ---- seed (OPTIONAL) ---------------------------------------------------
-        ui.text(x, y, "World Seed (optional, empty = random)", 1.0f, 0.9f, 0.9f, 0.9f, 0.95f);
-        y += 12;
-        menuInputField(ui, x, y, bw, bh, seedInput.toString(),
-                "text or numbers", createFocus == 1);
-        createSeedRect = new float[] {x, y, bw, bh};
-        y += bh + 10;
-
-        // ---- game mode toggle: two half-width buttons ---------------------------
-        ui.text(x, y, "Game Mode", 1.0f, 0.9f, 0.9f, 0.9f, 0.95f);
-        y += 11;
-        float halfW = (bw - 4) / 2f;
-        menuButton(ui, x, y, halfW, bh,
-                (createMode == GameMode.SURVIVAL ? ">> " : "") + "Survival", true, 4);
-        menuButton(ui, x + halfW + 4, y, halfW, bh,
-                (createMode == GameMode.CREATIVE ? ">> " : "") + "Creative", true, 5);
-        y += bh + 5;
-
-        // ---- difficulty: 4 buttons in a row -------------------------------------
-        ui.text(x, y, "Difficulty", 1.0f, 0.9f, 0.9f, 0.9f, 0.95f);
-        y += 11;
-        float qw = (bw - 12) / 4f;
-        String[] dlabels = {"Peaceful", "Easy", "Normal", "Hard"};
-        for (int i = 0; i < 4; i++) {
-            String mark = createDifficulty == Difficulty.values()[i] ? ">> " : "";
-            menuButton(ui, x + i * (qw + 4), y, qw, bh,
-                    mark + (qw < 62 && dlabels[i].length() > 6
-                            ? dlabels[i].substring(0, 6) : dlabels[i]), true, 6 + i);
-        }
-        y += bh + 4;
-        String dHint = switch (createDifficulty) {
-            case PEACEFUL -> "Peaceful: no monsters, no hunger, fast healing";
-            case EASY -> "Easy: monsters deal 30% less damage";
-            case NORMAL -> "Normal: the classic balance";
-            case HARD -> "Hard: monsters deal 40% more, starving kills";
-        };
-        ui.textCentered(y + 1, dHint, 1.0f, 0.62f, 0.66f, 0.72f, 0.9f);
-        y += 13;
-
+        // ---- bottom row: Create New World | Cancel (vanilla 150 grid) ----
         boolean canCreate = !nameInput.toString().trim().isEmpty();
-        menuButton(ui, x, y, bw, bh,
-                canCreate ? "Create New World" : "Enter a World Name to Create",
+        float bw2 = 150, gap = 4;
+        float bx = (w - bw2 * 2 - gap) / 2f;
+        float by = h - 28;
+        menuButton(ui, bx, by, bw2, bh,
+                canCreate ? "Create New World" : "Create New World",
                 canCreate, 1);
-        y += bh + 4;
-        // "Load Last Save" and "Back" share the last row so nothing runs
-        // past the bottom edge on 240-high GUI screens
-        menuButton(ui, x, y, halfW, bh, "Load Last Save", SaveManager.saveExists(), 2);
-        menuButton(ui, x + halfW + 4, y, halfW, bh, "Back", true, 3);
+        menuButton(ui, bx + bw2 + gap, by, bw2, bh, "Cancel", true, 3);
         ui.flush();
     }
 
@@ -7013,24 +10312,52 @@ public final class Game {
     }
 
     private void drawOptionsScreen(int w, int h) {
+        menuHits.clear();
+        nextMenuId = 1;
+        sliderRects.clear();
         Options o = Options.get();
-        boolean compact = h < 320;   // GUI scale 3 on small windows: no title, tight rows
+        boolean compact = h < 180;   // tiny GUI: drop the title
         if (!compact) {
-            ui.textCentered(h * 0.16f + 1, "Options", 2.0f, 0, 0, 0, 0.7f);
-            ui.textCentered(h * 0.16f, "Options", 2.0f, 1, 1, 1, 0.95f);
+            ui.textCenteredShadowed(8, "Options", 1.0f, 1, 1, 1, 1);
         }
 
-        float bw = 300, bh = h_BUTTON, gap = 4;
+        float bw = 310, bh = h_BUTTON, gap = 4;
         float x = (w - bw) / 2f;
         if (optionsPage == 0) {
-            // ---- page 0: video / controls ----
-            float y = compact ? 10 : h / 2f - 84;
-            menuSlider(ui, SLIDER_RD, x, y, bw, "Render Distance", Options.RD_MIN,
-                    Options.RD_MAX, o.renderDistance(), o.renderDistance() + " chunks");
-            y += bh + gap;
+            // ---- main page: FOV slider + vanilla 2-column screen grid ----
+            float y = compact ? 10 : 24;
             menuSlider(ui, SLIDER_FOV, x, y, bw, "FOV", Options.FOV_MIN,
-                    Options.FOV_MAX, o.fovDeg(),
-                    String.format(java.util.Locale.ROOT, "%.0f", o.fovDeg()));
+                    Options.FOV_MAX, o.fovDeg(), fovLabel(o.fovDeg()));
+            y += bh + gap + 4;
+            float halfW = (bw - gap) / 2f;
+            menuButton(ui, x, y, halfW, bh, "Online...", false, 99);            // disabled
+            menuButton(ui, x + halfW + gap, y, halfW, bh, "Skin Customization...", true, 23);
+            y += bh + gap;
+            menuButton(ui, x, y, halfW, bh, "Video Settings...", true, 20);
+            menuButton(ui, x + halfW + gap, y, halfW, bh, "Language...", false, 99);
+            y += bh + gap;
+            menuButton(ui, x, y, halfW, bh, "Resource Packs...", false, 99);
+            menuButton(ui, x + halfW + gap, y, halfW, bh, "Telemetry Data...", false, 99);
+            y += bh + gap;
+            menuButton(ui, x, y, halfW, bh, "Music & Sounds...", true, 21);
+            menuButton(ui, x + halfW + gap, y, halfW, bh, "Controls...", true, 22);
+            y += bh + gap;
+            menuButton(ui, x, y, halfW, bh, "Chat Settings...", false, 99);
+            menuButton(ui, x + halfW + gap, y, halfW, bh, "Accessibility Settings...", false, 99);
+            if (y + bh + 34 < h) {
+                y += bh + gap;
+                menuButton(ui, x, y, halfW, bh, "Credits & Attribution...", false, 99);
+            }
+            // Done, bottom center (vanilla 200 wide)
+            menuButton(ui, (w - 200) / 2f, h - 28, 200, bh, "Done", true, 9);
+        } else if (optionsPage == 2) {
+            // ---- video page: everything from the old video/controls page ----
+            float y = compact ? 10 : h / 2f - 84;
+            int rdEff = effRd();
+            String rdLabel = o.renderDistance() + " chunks"
+                    + (rdEff < o.renderDistance() ? " - eff " + rdEff : "");
+            menuSliderT(ui, SLIDER_RD, x, y, bw, "Render Distance",
+                    Options.rdSliderT(o.renderDistance()), rdLabel);
             y += bh + gap;
             menuSlider(ui, SLIDER_SENS, x, y, bw, "Mouse Sensitivity", Options.SENS_MIN,
                     Options.SENS_MAX, o.mouseSens(),
@@ -7054,9 +10381,16 @@ public final class Game {
             menuButton(ui, x + halfW + gap, y, halfW, bh,
                     "Show FPS: " + (o.showFps() ? "ON" : "OFF"), true);          // id 8
             y += bh + gap;
+            // in-game only: the switch is instant (Survival <-> Creative)
+            boolean inGame = worldActive && "pause".equals(optionsReturn);
+            String gmLabel = inGame ? "Game Mode: " + gameMode.label : "Game Mode";
+            menuButton(ui, x, y, halfW, bh, gmLabel, inGame, 11);
+            menuButton(ui, x + halfW + gap, y, halfW, bh,
+                    "Allow Cheats: " + (o.allowCheats() ? "ON" : "OFF"), true, 12);
+            y += bh + gap;
             menuButton(ui, x, y, halfW, bh, o.viewBobbingLabel(), true, 10);
             menuButton(ui, x + halfW + gap, y, halfW, bh, "Done", true, 9);
-            if (!compact) {
+            if (!compact && y + bh + 26 < h) {
                 ui.textCentered(y + bh + 16,
                         "F11 toggles fullscreen anywhere  -  settings save to options.txt",
                         1.0f, 0.7f, 0.72f, 0.8f, 0.85f);
@@ -7095,6 +10429,13 @@ public final class Game {
             }
         }
         ui.flush();
+    }
+
+    /** Vanilla FOV slider label: Normal at 70, Quake Pro at 110. */
+    private static String fovLabel(float fovDeg) {
+        if (Math.abs(fovDeg - 110f) < 0.5f) return "Quake Pro";
+        if (Math.abs(fovDeg - 70f) < 0.5f) return "Normal";
+        return String.format(java.util.Locale.ROOT, "%.0f", fovDeg);
     }
 
     /** Key Bindings screen: click an action, then press the new key. */

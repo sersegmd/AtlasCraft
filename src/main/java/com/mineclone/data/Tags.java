@@ -8,8 +8,8 @@ import java.util.Set;
 
 /**
  * Vanilla tag registry (data/tags.json) plus the tool tier tables that
- * drive harvest checks and mining speed. Tag ids are stored unsigned
- * (0..255) everywhere, matching the byte id convention of the game.
+ * drive harvest checks and mining speed. Tag ids are plain ints (W1
+ * widened space; legacy ids 0..255 keep their numeric values).
  *
  * Tool ids and speeds follow vanilla: wood 2, stone 4, iron 6, gold 12,
  * diamond 8. Harvest tiers: wood/gold = 0, stone = 1, iron = 2,
@@ -111,7 +111,7 @@ final class Tags {
             Object raw = rawOf(all, ref);
             if (raw != null) addAll(raw, out, all, seen, tag);
         } else if (v instanceof Number) {
-            out.add(((Number) v).intValue() & 0xFF);
+            out.add(((Number) v).intValue());   // W1: ids may exceed 255
         }
     }
 
@@ -127,21 +127,20 @@ final class Tags {
     // ---- lookups ---------------------------------------------------------------
 
     /** True when the block id is in the given block tag. */
-    static boolean blockIn(byte blockId, String tag) {
+    static boolean blockIn(int blockId, String tag) {
         ensure();
         Set<Integer> s = blockTags.get(tag);
-        return s != null && s.contains(blockId & 0xFF);
+        return s != null && s.contains(blockId);
     }
 
     /** True when the item id is in the given item tag (block tags as fallback:
      *  placeables are held in the grid under their block id). */
     static boolean itemIn(int itemId, String tag) {
         ensure();
-        int u = itemId & 0xFF;
         Set<Integer> s = itemTags.get(tag);
-        if (s != null && s.contains(u)) return true;
+        if (s != null && s.contains(itemId)) return true;
         s = blockTags.get(tag);
-        return s != null && s.contains(u);
+        return s != null && s.contains(itemId);
     }
 
     /** Union of an item tag and a block tag - recipe ingredient lookup. */
@@ -158,18 +157,19 @@ final class Tags {
     /** Tool info of a held id, or null for hand / blocks / unknown items. */
     static Tool tool(int heldItemId) {
         ensure();
-        return tools.get(heldItemId & 0xFF);
+        return tools.get(heldItemId);
     }
 
-    /** Vanilla mine class of a block from its mineable/* tags, "none" otherwise. */
-    static String mineClass(byte blockId) {
+    /** Vanilla mine class of a block from its mineable/* tags, "none" otherwise.
+     *  B3: blocks missing from tags.json (e.g. ICE) fall back to the
+     *  Block.MINE_CLASS table instead of silently losing their tool bonus. */
+    static String mineClass(int blockId) {
         ensure();
-        int u = blockId & 0xFF;
-        if (inBlockSet(u, "mineable/pickaxe")) return "pickaxe";
-        if (inBlockSet(u, "mineable/axe")) return "axe";
-        if (inBlockSet(u, "mineable/shovel")) return "shovel";
-        if (inBlockSet(u, "mineable/hoe")) return "hoe";
-        return "none";
+        if (inBlockSet(blockId, "mineable/pickaxe")) return "pickaxe";
+        if (inBlockSet(blockId, "mineable/axe")) return "axe";
+        if (inBlockSet(blockId, "mineable/shovel")) return "shovel";
+        if (inBlockSet(blockId, "mineable/hoe")) return "hoe";
+        return com.mineclone.world.Block.mineClass(blockId);
     }
 
     private static boolean inBlockSet(int u, String tag) {
@@ -182,12 +182,11 @@ final class Tags {
      * 1 = needs stone tier (needs_stone_tool), 2 = needs iron tier,
      * 3 = needs diamond tier (obsidian).
      */
-    static int harvestTier(byte blockId) {
+    static int harvestTier(int blockId) {
         ensure();
-        int u = blockId & 0xFF;
-        if (inBlockSet(u, "needs_diamond_tool")) return 3;
-        if (inBlockSet(u, "needs_iron_tool")) return 2;
-        if (inBlockSet(u, "needs_stone_tool")) return 1;
+        if (inBlockSet(blockId, "needs_diamond_tool")) return 3;
+        if (inBlockSet(blockId, "needs_iron_tool")) return 2;
+        if (inBlockSet(blockId, "needs_stone_tool")) return 1;
         return 0;
     }
 }

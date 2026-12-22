@@ -10,7 +10,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * MineOS 3 - a Windows-style little "operating system" that boots on the
+ * MineOS 0.1 - a Windows-style little "operating system" that boots on the
  * Computer block's screen.
  *
  * Desktop layer: procedural blue-gradient wallpaper with a subtle pattern,
@@ -24,10 +24,10 @@ import java.util.List;
  * the input and the update tick every frame; every other window is paused.
  *
  * Shipped apps: "Minecraft 2D" (the persistent {@link MiniCraft} session for
- * this computer), Snake, Pong, 2048, Notepad, Minesweeper and Breakout.
- * MineOS is cached per computer block by Game, so window layout, high
- * scores and the mini Minecraft world all survive closing and re-opening
- * the monitor.
+ * this computer), Snake, Pong, 2048, Notepad, Minesweeper, Breakout and
+ * Tetris. MineOS is cached per computer block by Game, so window layout,
+ * high scores and the mini Minecraft world all survive closing and
+ * re-opening the monitor.
  *
  * The OS fills the whole monitor tube area Game passes in; mouse coordinates
  * are converted internally from global GUI units. ESC closes the focused
@@ -46,6 +46,9 @@ public final class MineOS {
 
     private static final int TB = 13;          // taskbar height
     private static final int TBH = 11;         // window title bar height
+    /** Desktop icon hit box - the draw pass highlights exactly this rect,
+     *  so art, hover and hit-test can never drift apart. */
+    private static final int ICON_W = 44, ICON_H = 40;
     private static final float BOOT_LEN = 1.15f;
 
     // Win10/11-ish theme (rgb 0..1): dark chrome, light content, blue accent
@@ -72,7 +75,7 @@ public final class MineOS {
         }
     }
     private final List<Win> wins = new ArrayList<>();   // bottom -> top; last = focused
-    private int snakeBest, pongWins, gapBest, msBest, brBest;
+    private int snakeBest, pongWins, gapBest, msBest, brBest, tetrisBest;
 
     private boolean startOpen;
     private boolean dragging;
@@ -89,6 +92,20 @@ public final class MineOS {
 
     /** The persistent mini Minecraft session (Game wires its sfx hook). */
     public MiniCraft minecraft() { return mc; }
+
+    /** QA/testing hook: the stored session best for an app title ("Tetris"). */
+    public int sessionBest(String app) {
+        return switch (app) {
+            case "Minecraft 2D" -> 0;
+            case "Snake" -> snakeBest;
+            case "Pong" -> pongWins;
+            case "2048" -> gapBest;
+            case "Minesweeper" -> msBest;
+            case "Breakout" -> brBest;
+            case "Tetris" -> tetrisBest;
+            default -> -1;
+        };
+    }
 
     private float deskH() { return sh - TB; }
 
@@ -136,9 +153,7 @@ public final class MineOS {
         }
 
         // start menu owns the whole screen while open (click outside closes it)
-        if (startOpen) {
-            if (handleStartMenu(in, m)) { in.clearTransient(); return; }
-        }
+        if (startOpen && handleStartMenu(in, m)) { in.clearTransient(); return; }
 
         // focused window: title bar buttons, then continuous app feed
         Win f = focusedWin();
@@ -152,6 +167,10 @@ public final class MineOS {
                 return;
             }
             if (in.consumeMouseLeftPress()) {
+                // the taskbar is always live: Start and the window buttons
+                // (focus / restore / minimize) must also work while a window
+                // is focused - the old code never reached them from here
+                if (taskbarClick(m)) { in.clearTransient(); return; }
                 // title bar buttons: [_] [+] [X]
                 if (inRect(f.x + f.w - 27, f.y - TBH + 1, 8, TBH - 2, m)) {
                     f.minimized = true;
@@ -177,6 +196,7 @@ public final class MineOS {
                 }
                 // click-away on a lower window: focus it (click consumed here,
                 // so the newly focused app must not see this press)
+                boolean hitLower = false;
                 for (int i = wins.size() - 2; i >= 0; i--) {
                     Win wn = wins.get(i);
                     if (wn.minimized) continue;
@@ -184,9 +204,14 @@ public final class MineOS {
                         focus(i);
                         if (m[1] < wn.y && m[1] >= wn.y - TBH) beginDrag(wn, m);
                         if (sfx != null) sfx.play("click", 0.2f);
+                        hitLower = true;
                         break;
                     }
                 }
+                // a click that hit no window and no chrome falls through to
+                // the desktop icons (Windows-style: icons stay clickable
+                // behind open windows)
+                if (!hitLower) iconClick(m);
                 in.clearTransient();
                 return;
             }
@@ -198,7 +223,12 @@ public final class MineOS {
             return;
         }
 
-        // no focused window: clicks reach lower windows / taskbar / icons
+        // no focused window: clicks reach lower windows / taskbar / icons.
+        // The press is consumed EXACTLY ONCE here and then routed. The old
+        // code consumed it in the window loop and the taskbar / icon handlers
+        // re-consumed (and got nothing), so a fresh desktop was completely
+        // click-dead: no icon opened, Start did nothing - the reported
+        // "can't enter any game and can't press any button".
         if (in.consumeMouseLeftPress()) {
             for (int i = wins.size() - 1; i >= 0; i--) {
                 Win wn = wins.get(i);
@@ -211,11 +241,9 @@ public final class MineOS {
                     return;
                 }
             }
+            if (taskbarClick(m)) { in.clearTransient(); return; }
+            iconClick(m);
         }
-
-        // taskbar, then desktop icons
-        if (handleTaskbar(in, m)) { in.clearTransient(); return; }
-        handleIcons(in, m);
         in.clearTransient();
     }
 
@@ -238,6 +266,13 @@ public final class MineOS {
             if (!wins.get(i).minimized) return wins.get(i);
         }
         return null;
+    }
+
+    /** True while an app window owns the screen: the OS gets the keyboard,
+     *  so Game must not steal keys (typing 'e' in Notepad must not exit the
+     *  monitor - ESC or the X button are the ways out from inside an app). */
+    public boolean appHasFocus() {
+        return focusedWin() != null;
     }
 
     /** Advances only the focused app (unfocused windows are paused). */
@@ -284,6 +319,7 @@ public final class MineOS {
         } else {
             wn.x = wn.saveX; wn.y = wn.saveY; wn.w = wn.saveW; wn.h = wn.saveH;
         }
+        wn.app.onResize(wn.w, wn.h);       // keep app-side layout math in sync
         if (sfx != null) sfx.play("click", 0.35f);
     }
 
@@ -300,6 +336,7 @@ public final class MineOS {
             if (b > 0 && (msBest == 0 || b < msBest)) msBest = b;
         }
         if (a instanceof Breakout bk) brBest = Math.max(brBest, bk.getBest());
+        if (a instanceof Tetris t) tetrisBest = Math.max(tetrisBest, t.getBest());
         wins.remove(i);
         dragging = false;
         if (sfx != null) sfx.play("click", 0.3f);
@@ -311,18 +348,20 @@ public final class MineOS {
 
     // ---- app registry -------------------------------------------------------------
 
-    /** App ids: 0 MC2D, 1 Snake, 2 Pong, 3 2048, 4 Notepad, 5 Minesweeper, 6 Breakout. */
+    /** App ids: 0 MC2D, 1 Snake, 2 Pong, 3 2048, 4 Notepad, 5 Minesweeper,
+     *  6 Breakout, 7 Tetris. */
     private static final String[] APP_NAMES = {
-            "Minecraft 2D", "Snake", "Pong", "2048", "Notepad", "Minesweeper", "Breakout"};
+            "Minecraft 2D", "Snake", "Pong", "2048", "Notepad", "Minesweeper", "Breakout",
+            "Tetris"};
     /** Short desktop labels (long names would clip at the tube edge). */
     private static final String[] ICON_LABELS = {
-            "MC 2D", "Snake", "Pong", "2048", "Notes", "Mines", "Brkout"};
-    private static final float[] APP_W = {240, 208, 216, 196, 190, 150, 216};
-    private static final float[] APP_H = {150, 158, 152, 168, 140, 170, 140};
+            "MC 2D", "Snake", "Pong", "2048", "Notes", "Mines", "Brkout", "Tetris"};
+    private static final float[] APP_W = {240, 208, 216, 196, 190, 150, 216, 150};
+    private static final float[] APP_H = {150, 158, 152, 168, 140, 170, 140, 210};
 
     /** Start-menu rows: -1 = "GAMES" header, -2 = "SYSTEM" header,
      *  -3 = separator, -4 = Shut Down, >=0 = app id. */
-    private static final int[] MENU_ROWS = {-1, 0, 1, 2, 3, 5, 6, -2, 4, -3, -4};
+    private static final int[] MENU_ROWS = {-1, 0, 1, 2, 3, 5, 6, 7, -2, 4, -3, -4};
     private static final int MENU_HDR_H = 9, MENU_ITEM_H = 14, MENU_SEP_H = 3;
     /** Row heights in menu order. */
     private static int rowH(int row) {
@@ -330,13 +369,25 @@ public final class MineOS {
         if (row == -3) return MENU_SEP_H;
         return MENU_ITEM_H;
     }
-    private static final int MENU_H = 12 + 9 + 6 * MENU_ITEM_H + 9 + MENU_ITEM_H
-            + MENU_SEP_H + MENU_ITEM_H + 4;
+    /** Menu height: top pad + title row + every menu row + bottom pad.
+     *  Derived from MENU_ROWS so adding an app reflows automatically. */
+    private static final int MENU_H = computeMenuH();
+    private static int computeMenuH() {
+        int h = 12;                       // title pad
+        for (int r = 0; r < MENU_ROWS.length; r++) h += rowH(MENU_ROWS[r]);
+        return h + 4;                     // bottom pad
+    }
 
     // ---- taskbar + start menu ---------------------------------------------------
 
-    private boolean handleTaskbar(Input in, double[] m) {
-        if (!in.consumeMouseLeftPress()) return false;
+    /** Taskbar click routing (the press has already been consumed by the
+     *  caller). Returns true when a taskbar control was hit: the Start
+     *  button toggles the start menu, a window button focuses / restores,
+     *  and clicking the focused window's button minimizes it (Windows
+     *  style). Runs no matter which window is focused - the strip is always
+     *  clickable, exactly like the render pass always draws it. */
+    private boolean taskbarClick(double[] m) {
+        if (m[1] < sh - TB) return false;              // not over the strip
         // start button
         if (inRect(1, sh - TB + 1, 40, TB - 2, m)) {
             startOpen = !startOpen;
@@ -347,7 +398,7 @@ public final class MineOS {
         float bx = 44;
         float clockW = uiTextW(trayText(), 0.9f) + 10;
         for (Win wn : wins) {
-            float bw = Math.min(64, 10 + uiTextW(wn.app.title() + wn.app.badge(), 0.9f));
+            float bw = taskbarButtonWidth(wn);
             if (bx + bw > sw - clockW - 2) break;          // tray wins the space
             if (inRect(bx, sh - TB + 1, bw, TB - 2, m)) {
                 if (wn.minimized) {
@@ -363,9 +414,14 @@ public final class MineOS {
             }
             bx += bw + 2;
         }
-        // tray clock is not clickable; a desktop click just closes the menu
-        if (startOpen) startOpen = false;
+        // tray clock is not clickable; empty strip space falls through
         return false;
+    }
+
+    /** One shared source for the taskbar window-button width (the input
+     *  hit-test and the render pass must agree or buttons go dead). */
+    private static float taskbarButtonWidth(Win wn) {
+        return Math.min(64, 10 + uiTextW(wn.app.title() + wn.app.badge(), 0.9f));
     }
 
     /** Tray text: live clock when wired by Game, else a fixed noon time. */
@@ -377,7 +433,9 @@ public final class MineOS {
     private boolean handleStartMenu(Input in, double[] m) {
         if (!in.consumeMouseLeftPress()) return false;
         float my = sh - TB - MENU_H;
-        if (!inRect(1, my, 118, MENU_H, m)) {
+        // hit rect == drawn rect (q(ui, 0, my, 118, MENU_H)) so there is no
+        // dead column on the menu's left edge
+        if (!inRect(0, my, 118, MENU_H, m)) {
             startOpen = false;                             // outside click closes
             return true;
         }
@@ -429,6 +487,7 @@ public final class MineOS {
             wn.maximized = true;
             wn.saveX = wn.x; wn.saveY = wn.y; wn.saveW = wn.w; wn.saveH = wn.h;
             wn.x = 0; wn.y = TBH; wn.w = sw; wn.h = deskH() - TBH;
+            mc.onResize(wn.w, wn.h);           // content size known before frame 1
             wins.add(wn);
             return;
         }
@@ -451,21 +510,24 @@ public final class MineOS {
             case 3 -> new Apps.Gap(sfx, gapBest);
             case 5 -> new Minesweeper(sfx, seed ^ 0x4153L, msBest);
             case 6 -> new Breakout(sfx, seed ^ 0x6272L, brBest);
+            case 7 -> new Tetris(sfx, tetrisBest);
             default -> new Apps.Notepad();
         };
+        app.onResize(dw, dh);              // input math matches layout from frame 1
         wins.add(new Win(app, dx, dy, dw, dh));
     }
 
 
     // ---- desktop icons -----------------------------------------------------------
 
-    private void handleIcons(Input in, double[] m) {
-        if (in.consumeMouseLeftPress()) {
-            for (int i = 0; i < APP_NAMES.length; i++) {
-                if (inRect(iconX(i), iconY(i), 44, 40, m)) {
-                    openApp(i);
-                    return;
-                }
+    /** Desktop icon click (press already consumed): opens the app whose
+     *  hit rect contains the mouse. The hit rect is the same ICON_W x ICON_H
+     *  box the draw pass highlights, so there is no dead zone. */
+    private void iconClick(double[] m) {
+        for (int i = 0; i < APP_NAMES.length; i++) {
+            if (inRect(iconX(i), iconY(i), ICON_W, ICON_H, m)) {
+                openApp(i);
+                return;
             }
         }
     }
@@ -481,6 +543,17 @@ public final class MineOS {
     public void qaOpen(int i) {
         booted = true;
         qaPending = i;
+    }
+
+    /**
+     * QA hook (R3-D, headless): opens app id via the real openApp path and
+     * immediately closes it, applying the on-close best-score bookkeeping -
+     * no GL needed since nothing renders.
+     */
+    public void qaOpenAndClose(int id) {
+        booted = true;
+        openApp(id);
+        if (!wins.isEmpty()) closeWin(wins.size() - 1);
     }
 
     // ---- rendering ----------------------------------------------------------------
@@ -505,7 +578,7 @@ public final class MineOS {
             renderDesktop(ui, atlas);
             for (int i = 0; i < wins.size(); i++) {
                 Win wn = wins.get(i);
-                if (!wn.minimized) renderWindow(ui, atlas, wn, i == wins.size() - 1);
+                if (!wn.minimized) renderWindow(ui, atlas, wn, wn == focusedWin());
             }
             renderTaskbar(ui, atlas);
             if (startOpen) renderStartMenu(ui, atlas);
@@ -514,6 +587,74 @@ public final class MineOS {
         ui.flush();
         ui.flushTex();
         GL11.glDisable(GL11.GL_SCISSOR_TEST);
+    }
+
+    // ---- QA seams (headless driving from com.mineclone.qa.R3D) ---------------
+    // These never touch GL: they expose window-manager state and the exact
+    // rects the input handlers hit-test, so the suite can click real pixels
+    // and assert on the same geometry the render pass draws.
+
+    /** QA: sets the monitor tube rect without a render pass. handleInput
+     *  converts the global GUI mouse with it and feedApp derives the app-
+     *  local mouse from it, so headless tests can click real coordinates
+     *  before (or without) any GL frame. */
+    public void qaTube(float sx, float sy, float sw, float sh) {
+        this.sx = sx; this.sy = sy; this.sw = sw; this.sh = sh;
+        this.ox = sx; this.oy = sy;
+    }
+
+    public boolean qaBooted() { return booted; }
+    public boolean qaStartOpen() { return startOpen; }
+    public boolean qaDragging() { return dragging; }
+    public int qaWindowCount() { return wins.size(); }
+    public String qaWindowTitle(int i) { return wins.get(i).app.title(); }
+    /** QA: content rect {x, y, w, h} in tube-local coords (the title bar
+     *  sits at y - TBH .. y). */
+    public float[] qaWindowRect(int i) {
+        Win wn = wins.get(i);
+        return new float[] {wn.x, wn.y, wn.w, wn.h};
+    }
+    public boolean qaWindowMinimized(int i) { return wins.get(i).minimized; }
+    public boolean qaWindowMaximized(int i) { return wins.get(i).maximized; }
+    /** QA: title of the focused (topmost non-minimized) window; null = desktop. */
+    public String qaFocusedTitle() {
+        Win f = focusedWin();
+        return f == null ? null : f.app.title();
+    }
+    /** QA: the app instance behind window i (cast to the concrete app). */
+    public Apps.App qaApp(int i) { return wins.get(i).app; }
+
+    public static float qaIconX(int i) { return iconX(i); }
+    public static float qaIconY(int i) { return iconY(i); }
+    public static int qaIconW() { return ICON_W; }
+    public static int qaIconH() { return ICON_H; }
+    public static int qaIconCount() { return APP_NAMES.length; }
+    public static String qaAppName(int i) { return APP_NAMES[i]; }
+    public static int qaTitleBarH() { return TBH; }
+    public static int qaTaskbarH() { return TB; }
+
+    /** QA: start-menu row count / id (-1 GAMES header, -2 SYSTEM header,
+     *  -3 separator, -4 Shut Down, >=0 app id) / hit rect {x, y, w, h} in
+     *  tube coords - the same walk hitMenuRow uses, so clicks land on real
+     *  rows. */
+    public static int qaMenuRowCount() { return MENU_ROWS.length; }
+    public static int qaMenuRowId(int r) { return MENU_ROWS[r]; }
+    public float[] qaMenuRowRect(int r) {
+        return new float[] {2, sh - TB - MENU_H + menuRowY(r), 114, rowH(MENU_ROWS[r])};
+    }
+
+    /** QA: taskbar button rect {x, y, w, h} for window i in tube coords, or
+     *  null when the tray clips it (same rule as input + render). */
+    public float[] qaTaskbarRect(int i) {
+        float bx = 44;
+        float clockW = uiTextW(trayText(), 0.9f) + 10;
+        for (int j = 0; j < wins.size(); j++) {
+            float bw = taskbarButtonWidth(wins.get(j));
+            if (bx + bw > sw - clockW - 2) return null;
+            if (j == i) return new float[] {bx, sh - TB + 1, bw, TB - 2};
+            bx += bw + 2;
+        }
+        return null;
     }
 
     // ---- global offset helpers: the OS renders in tube-local coordinates,
@@ -536,7 +677,7 @@ public final class MineOS {
     private void renderBoot(UiRenderer ui) {
         q(ui, 0, 0, sw, sh, 0.02f, 0.03f, 0.06f, 1);
         float t = Math.min(1f, bootT / BOOT_LEN);
-        centerText(ui, sw / 2f, sh * 0.30f, "AtlasOS 3", 2.2f, 0.35f, 0.65f, 0.95f, 1);
+        centerText(ui, sw / 2f, sh * 0.30f, "AtlasOS 0.1", 2.2f, 0.35f, 0.65f, 0.95f, 1);
         centerText(ui, sw / 2f, sh * 0.30f + 20, "starting desktop...", 0.8f,
                 0.55f, 0.70f, 0.90f, 0.9f);
         float bw = sw * 0.55f, bx = (sw - bw) / 2f, by = sh * 0.62f;
@@ -579,8 +720,8 @@ public final class MineOS {
         // icons
         for (int i = 0; i < APP_NAMES.length; i++) {
             float ix = iconX(i), iy = iconY(i);
-            boolean hov = inRect(ix, iy, 44, 40, localM);
-            if (hov) q(ui, ix - 2, iy - 2, 48, 44, 1, 1, 1, 0.10f);
+            boolean hov = inRect(ix, iy, ICON_W, ICON_H, localM);
+            if (hov) q(ui, ix - 2, iy - 2, ICON_W + 4, ICON_H + 4, 1, 1, 1, 0.10f);
             renderIcon(ui, atlas, i, ix, iy, 26);
             String label = ICON_LABELS[i];
             float tw = ui.textWidth(label, 0.75f);
@@ -592,7 +733,7 @@ public final class MineOS {
     }
 
     /** Little pixel-art icon for app id (0 Minecraft, 1 Snake, 2 Pong, 3 2048,
-     *  4 Notepad, 5 Minesweeper, 6 Breakout). */
+     *  4 Notepad, 5 Minesweeper, 6 Breakout, 7 Tetris). */
     private void renderIcon(UiRenderer ui, TextureAtlas atlas, int i, float x, float y, float s) {
         q(ui, x + 2, y + 2, s, s, 0, 0, 0, 0.55f);
         switch (i) {
@@ -633,7 +774,7 @@ public final class MineOS {
                 q(ui, x + 16.5f, y + 16.5f, 4, 4, 0.08f, 0.08f, 0.1f, 1);   // mine
                 t(ui, x + 6.5f, y + 6, "1", 0.9f, 0.2f, 0.42f, 0.95f, 1);   // digit
             }
-            default -> {                                       // breakout
+            case 6 -> {                                       // breakout
                 q(ui, x + 2, y + 2, s, s, 0.07f, 0.09f, 0.14f, 1);
                 q(ui, x + 5, y + 5, 7, 4, 0.86f, 0.26f, 0.20f, 1);
                 q(ui, x + 13, y + 5, 7, 4, 0.95f, 0.60f, 0.18f, 1);
@@ -641,6 +782,15 @@ public final class MineOS {
                 q(ui, x + 13, y + 10, 7, 4, 0.42f, 0.78f, 0.30f, 1);
                 q(ui, x + 12, y + 17, 5, 5, 0.98f, 0.96f, 0.85f, 1);
                 q(ui, x + 8, y + 24, 12, 3, 0.30f, 0.62f, 0.95f, 1);
+            }
+            default -> {                                      // tetris
+                q(ui, x + 2, y + 2, s, s, 0.05f, 0.055f, 0.07f, 1);
+                // an S, an L and an I dropping into the well
+                q(ui, x + 4, y + 6, 5, 5, 0.92f, 0.30f, 0.26f, 1);
+                q(ui, x + 9, y + 6, 5, 5, 0.92f, 0.30f, 0.26f, 1);
+                q(ui, x + 9, y + 11, 5, 5, 0.42f, 0.88f, 0.42f, 1);
+                q(ui, x + 14, y + 11, 5, 5, 0.42f, 0.88f, 0.42f, 1);
+                q(ui, x + 6, y + 19, 16, 4, 0.36f, 0.85f, 0.92f, 1);
             }
         }
     }
@@ -706,7 +856,7 @@ public final class MineOS {
         float clockW = uiTextW(trayText(), 0.9f) + 10;
         for (Win wn : wins) {
             String label = wn.app.title() + wn.app.badge();
-            float bw = Math.min(64, 10 + uiTextW(label, 0.9f));
+            float bw = taskbarButtonWidth(wn);
             if (bx + bw > sw - clockW - 2) break;
             boolean isFocused = wn == focusedWin() && !wn.minimized;
             q(ui, bx, sh - TB + 1, bw, TB - 2,
@@ -731,7 +881,7 @@ public final class MineOS {
         q(ui, 0, my, 118, MENU_H, 0, 0, 0, 0.85f);
         q(ui, 1, my + 1, 116, MENU_H - 2, TITLE_R, TITLE_G, TITLE_B, 1);
         q(ui, 1, my + 1, 116, 1, ACC_R, ACC_G, ACC_B, 1);
-        t(ui, 4, my + 2, "AtlasOS 3", 0.85f, 0.55f, 0.75f, 0.95f, 1);
+        t(ui, 4, my + 2, "AtlasOS 0.1", 0.85f, 0.55f, 0.75f, 0.95f, 1);
         for (int r = 0; r < MENU_ROWS.length; r++) {
             int row0 = MENU_ROWS[r];
             float y = my + menuRowY(r);

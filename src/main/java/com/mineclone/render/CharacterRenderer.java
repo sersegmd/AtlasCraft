@@ -98,9 +98,9 @@ public final class CharacterRenderer {
         public float rightLegX;
         public float leftLegX;
         public float swing;          // 0..1 attack/mine swing progress (0 = none)
-        public byte heldBlock = -1;  // held inventory id (block OR item; -1 = bare hand)
+        public int heldBlock = -1;   // held inventory id (block OR item; -1 = bare hand) - W1: was byte
         /** Worn armor ids per slot (0 helmet, 1 chest, 2 legs, 3 boots; 0 = none). */
-        public final byte[] armor = new byte[4];
+        public final int[] armor = new int[4];
     }
 
     private enum Part {
@@ -285,19 +285,19 @@ public final class CharacterRenderer {
      */
     private void drawArmor(Pose pose) {
         boolean any = false;
-        for (byte a : pose.armor) {
+        for (int a : pose.armor) {
             if (a != 0) { any = true; break; }
         }
         if (!any) return;
         bindAtlas();
         shader.set("uSolid", 1f);
         for (int slot = 0; slot < 4; slot++) {
-            byte id = pose.armor[slot];
+            int id = pose.armor[slot];
             if (id == 0) continue;
-            int u = id & 0xFF;
-            int dh = com.mineclone.inventory.Items.DIAMOND_HELMET & 0xFF;
-            int gh = com.mineclone.inventory.Items.GOLD_HELMET & 0xFF;
-            int ih = com.mineclone.inventory.Items.IRON_HELMET & 0xFF;
+            int u = id;
+            int dh = com.mineclone.inventory.Items.DIAMOND_HELMET;
+            int gh = com.mineclone.inventory.Items.GOLD_HELMET;
+            int ih = com.mineclone.inventory.Items.IRON_HELMET;
             float[] tint = ARMOR_TINT[u >= dh ? 3 : u >= gh ? 2 : u >= ih ? 1 : 0];
             shader.set("uTint", tint[0], tint[1], tint[2]);
             switch (slot) {
@@ -390,7 +390,7 @@ public final class CharacterRenderer {
      * so the item only follows the hand POSITION and stays upright in body
      * space. The caller must have called itemRenderer.begin() first.
      */
-    private void drawHeldItem(Matrix4f anchor, byte heldId, float bright, int tileOverride) {
+    private void drawHeldItem(Matrix4f anchor, int heldId, float bright, int tileOverride) {
         int u = heldId & 0xFF;                     // UNSIGNED: item ids >= 128 wrap negative
         if (heldId == -1 || u == 0) return;        // bare hand (-1) / air
         // blocks keep their mini-cube model; items (ids >= Block.COUNT, which
@@ -489,7 +489,7 @@ public final class CharacterRenderer {
      */
     public void drawHand(float swing, float bobX, float bobY, float equip,
                          float eat, float wobble, float bow,
-                         byte heldId, int heldTile) {
+                         int heldId, int heldTile) {
         float f = (float) Math.sin(Math.sqrt(Math.max(0, swing)) * Math.PI);
         float e = 1f - Math.min(1f, Math.max(0f, equip));
 

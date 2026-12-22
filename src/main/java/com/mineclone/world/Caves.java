@@ -313,7 +313,7 @@ public final class Caves {
      *                 {wx, wz, h, boost*1000} - the winding tube segments
      *                 must be carveable from BOTH sides of a chunk border
      */
-    public void carve(Chunk c, byte[] b, int[] heights, int[][] funnels) {
+    public void carve(Chunk c, short[] b, int[] heights, int[][] funnels) {
         final int cols = Chunk.SIZE * Chunk.SIZE;
 
         int hMin = Integer.MAX_VALUE, hMax = 0;
@@ -328,12 +328,51 @@ public final class Caves {
         final int yLo = 4;
         final int yWorms = Math.min(hMax, Y_CAVE_MAX);
 
+        // PERF (P1 worldgen speed pass): the per-column 2D rarity gates are
+        // sampled in one pre-pass; the 3D worm/noodle fields are only built
+        // when at least one column actually has that carver enabled (the
+        // gates are regional, so whole chunks regularly skip 3 of the 6
+        // field builds). Output is unchanged: fields that are never sampled
+        // were pure waste.
+        boolean[] tunnelsOnA = new boolean[cols];
+        boolean[] wormsOnA = new boolean[cols];
+        boolean[] noodleOnA = new boolean[cols];
+        double[] tElevA = new double[cols];
+        double[] tElev2A = new double[cols];
+        double[] tThA = new double[cols];
+        double[] tRoA = new double[cols];
+        boolean anyWorms = false, anyNoodle = false;
+        for (int lz = 0; lz < Chunk.SIZE; lz++) {
+            for (int lx = 0; lx < Chunk.SIZE; lx++) {
+                int ci = lz * Chunk.SIZE + lx;
+                final int wx = x0 + lx;
+                final int wz = z0 + lz;
+                tElevA[ci] = noise.fbm2(wx * TUNNEL_ELEV_FREQ + 211.7,
+                        wz * TUNNEL_ELEV_FREQ - 781.3, 3, 2.0, 0.5);
+                tElev2A[ci] = noise.fbm2(wx * TUNNEL_ELEV_FREQ - 517.3,
+                        wz * TUNNEL_ELEV_FREQ + 911.9, 3, 2.0, 0.5);
+                double tRar = noise.perlin2(wx * TUNNEL_RARITY_FREQ + 91.1,
+                        wz * TUNNEL_RARITY_FREQ + 517.9);
+                tThA[ci] = noise.perlin2(wx * (1 / 64.0) + 33.3, wz * (1 / 64.0) - 711.1);
+                tRoA[ci] = noise.perlin2(wx * (1 / 48.0) - 555.5, wz * (1 / 48.0) + 202.2);
+                double wRar = noise.perlin2(wx * TUNNEL_RARITY_FREQ - 871.3,
+                        wz * TUNNEL_RARITY_FREQ + 141.1);
+                double nSel = noise.perlin2(wx * NOODLE_SEL_FREQ + 601.1,
+                        wz * NOODLE_SEL_FREQ - 331.7);
+                tunnelsOnA[ci] = tRar > TUNNEL_RARITY_TH;
+                wormsOnA[ci] = wRar > WORM_RARITY_TH;
+                noodleOnA[ci] = nSel >= 0.0;
+                anyWorms |= wormsOnA[ci];
+                anyNoodle |= noodleOnA[ci];
+            }
+        }
+
         Field cheese = build(this::cheeseAt, x0, x1, yLo, Y_CHEESE_SHUT, z0, z1);
-        Field wormA = build(this::wormAAt, x0, x1, yLo, yWorms, z0, z1);
-        Field wormB = build(this::wormBAt, x0, x1, yLo, yWorms, z0, z1);
-        Field wormTh = build(this::wormThAt, x0, x1, yLo, yWorms, z0, z1);
-        Field noodA = build(this::noodAAt, x0, x1, yLo, yWorms, z0, z1);
-        Field noodB = build(this::noodBAt, x0, x1, yLo, yWorms, z0, z1);
+        Field wormA = anyWorms ? build(this::wormAAt, x0, x1, yLo, yWorms, z0, z1) : null;
+        Field wormB = anyWorms ? build(this::wormBAt, x0, x1, yLo, yWorms, z0, z1) : null;
+        Field wormTh = anyWorms ? build(this::wormThAt, x0, x1, yLo, yWorms, z0, z1) : null;
+        Field noodA = anyNoodle ? build(this::noodAAt, x0, x1, yLo, yWorms, z0, z1) : null;
+        Field noodB = anyNoodle ? build(this::noodBAt, x0, x1, yLo, yWorms, z0, z1) : null;
         // E6: the old Field ent (funnel "blob" carve) is gone together with
         // the blob carve itself - the blob was vertically stretched noise and
         // just re-carved the same straight shaft; the winding descent below
@@ -347,23 +386,15 @@ public final class Caves {
                 final int wx = x0 + lx;
                 final int wz = z0 + lz;
 
-                // 2D per-column fields (sampled once per column)
-                double tElev = noise.fbm2(wx * TUNNEL_ELEV_FREQ + 211.7,
-                        wz * TUNNEL_ELEV_FREQ - 781.3, 3, 2.0, 0.5);
-                double tElev2 = noise.fbm2(wx * TUNNEL_ELEV_FREQ - 517.3,
-                        wz * TUNNEL_ELEV_FREQ + 911.9, 3, 2.0, 0.5);
-                double tRar = noise.perlin2(wx * TUNNEL_RARITY_FREQ + 91.1,
-                        wz * TUNNEL_RARITY_FREQ + 517.9);
-                double tTh = noise.perlin2(wx * (1 / 64.0) + 33.3, wz * (1 / 64.0) - 711.1);
-                double tRo = noise.perlin2(wx * (1 / 48.0) - 555.5, wz * (1 / 48.0) + 202.2);
-                double wRar = noise.perlin2(wx * TUNNEL_RARITY_FREQ - 871.3,
-                        wz * TUNNEL_RARITY_FREQ + 141.1);
-                double nSel = noise.perlin2(wx * NOODLE_SEL_FREQ + 601.1,
-                        wz * NOODLE_SEL_FREQ - 331.7);
+                // 2D per-column fields (sampled once per column, pre-pass above)
+                double tElev = tElevA[ci];
+                double tElev2 = tElev2A[ci];
+                double tTh = tThA[ci];
+                double tRo = tRoA[ci];
 
-                boolean tunnelsOn = tRar > TUNNEL_RARITY_TH;
-                boolean wormsOn = wRar > WORM_RARITY_TH;
-                boolean noodleOn = nSel >= 0.0;
+                boolean tunnelsOn = tunnelsOnA[ci];
+                boolean wormsOn = wormsOnA[ci];
+                boolean noodleOn = noodleOnA[ci];
 
                 // base carvers never open the topsoil; the entrance funnel
                 // is the only thing that may pierce the shell, and only on
@@ -373,7 +404,7 @@ public final class Caves {
 
                 for (int y = yLo + 1; y <= h; y++) {
                     int idx = Chunk.index(lx, y, lz);
-                    byte id = b[idx];
+                    int id = b[idx] & 0xFFFF;
                     if (id == Block.AIR || id == Block.BEDROCK
                             || id == Block.WATER || id == Block.LAVA) continue;
 
@@ -400,31 +431,34 @@ public final class Caves {
                         // 2. cheese caverns - DEEP caverns only (y <= 44),
                         //    squeezed shut towards both floor and surface
                         if (!carved && y > Y_CHEESE_SOLID && y <= Y_CHEESE_SHUT) {
-                            if (cheese.at(wx, y, wz) < cheeseThreshold(y)) {
+                            if (cheese.at(wx, y, wz) < CHEESE_TH_TABLE[y]) {
                                 carved = true;
                             }
                         }
-                        // 3. spaghetti 3D worms - 3-5 blocks wide, denser deep
+                        // 3. spaghetti 3D worms - 3-5 blocks wide, denser deep.
+                        //    PERF: |a| < th && |b| < th == max(|a|,|b|) < th, so
+                        //    the second 3D sample is skipped whenever the first
+                        //    one already proves the cell solid (~90% of blocks).
                         if (!carved && wormsOn && y <= Y_CAVE_MAX) {
-                            double aa = Math.abs(wormA.at(wx, y, wz));
-                            double bb = Math.abs(wormB.at(wx, y, wz));
                             double th = WORM_TH_BASE - WORM_TH_VAR * wormTh.at(wx, y, wz)
                                     + WORM_DEPTH_BONUS * (1.0 - y / (double) Y_CAVE_MAX);
-                            if (Math.max(aa, bb) < th) carved = true;
+                            double aa = Math.abs(wormA.at(wx, y, wz));
+                            if (aa < th && Math.abs(wormB.at(wx, y, wz)) < th) carved = true;
                         }
                         // 4. noodle caves (E3 fix: capped at Y_CAVE_MAX so the
                         //    clamped lattice can never sheet-carve upwards)
                         if (!carved && noodleOn && y >= Y_NOODLE_MIN && y <= Y_CAVE_MAX) {
                             double aa = Math.abs(noodA.at(wx, y, wz));
-                            double bb = Math.abs(noodB.at(wx, y, wz));
-                            if (Math.max(aa, bb) < NOODLE_TH) carved = true;
+                            if (aa < NOODLE_TH && Math.abs(noodB.at(wx, y, wz)) < NOODLE_TH) {
+                                carved = true;
+                            }
                         }
                     }
 
                     if (carved) {
                         // E3 fix: flat lava lakes - every carved cell at or
                         // below y=11 floods with lava, nothing above y=12
-                        b[idx] = (y <= Y_LAVA) ? Block.LAVA : Block.AIR;
+                        b[idx] = (short) ((y <= Y_LAVA) ? Block.LAVA : Block.AIR);
                     }
                 }
             }
@@ -446,9 +480,10 @@ public final class Caves {
                 float fboost = f[3] * 0.001f;
                 int fb = Math.max(FUNNEL_BOTTOM_Y, fh - 90);
                 double fLen = Math.max(1.0, fh - fb);
+                double[] ctr = new double[2];   // reused across depths
                 for (int y = fb + 1; y <= fh; y++) {
                     double p = (double) (fh - y) / fLen;      // 0 surface..1 bottom
-                    double[] ctr = funnelCenter(fwx, fwz, fh, y);
+                    funnelCenterInto(fwx, fwz, fh, y, ctr);
                     double cx = ctr[0], cz = ctr[1];
                     double r = 1.15 + 0.95 * p + fboost * 0.8;
                     if (p > 0.8) r += (p - 0.8) * 9.0;        // bottom bulb
@@ -464,10 +499,10 @@ public final class Caves {
                             int tx = (ccx + ox) - x0;
                             if (tx < 0 || tx >= Chunk.SIZE) continue;
                             int tIdx = Chunk.index(tx, y, tz);
-                            byte id = b[tIdx];
+                            int id = b[tIdx] & 0xFFFF;
                             if (id == Block.AIR || id == Block.BEDROCK
                                     || id == Block.WATER || id == Block.LAVA) continue;
-                            b[tIdx] = (y <= Y_LAVA) ? Block.LAVA : Block.AIR;
+                            b[tIdx] = (short) ((y <= Y_LAVA) ? Block.LAVA : Block.AIR);
                         }
                     }
                 }
@@ -480,17 +515,29 @@ public final class Caves {
      * in the deep band, squeezes shut towards the bedrock floor (E3 fix: the
      * squeeze is restored) and towards the surface taper so rooms always keep
      * a solid shell where they should.
+     * PERF (P1): precomputed once at class init - the old code re-derived
+     * the same per-y value for every block of every chunk.
      */
-    private static double cheeseThreshold(int y) {
-        double th = CHEESE_TH;
-        if (y > Y_CHEESE_TOP) {
-            th -= (y - Y_CHEESE_TOP) * CHEESE_TOP_TAPER
-                    / (Y_CHEESE_SHUT - Y_CHEESE_TOP);
-        } else if (y < Y_CHEESE_BOTTOM) {
-            th -= (Y_CHEESE_BOTTOM - y) * CHEESE_BOTTOM_SQUEEZE
-                    / (Y_CHEESE_BOTTOM - Y_CHEESE_SOLID);
+    private static final double[] CHEESE_TH_TABLE = buildCheeseThresholdTable();
+
+    private static double[] buildCheeseThresholdTable() {
+        double[] t = new double[Y_CHEESE_SHUT + 1];
+        for (int y = 0; y <= Y_CHEESE_SHUT; y++) {
+            double th = CHEESE_TH;
+            if (y > Y_CHEESE_TOP) {
+                th -= (y - Y_CHEESE_TOP) * CHEESE_TOP_TAPER
+                        / (Y_CHEESE_SHUT - Y_CHEESE_TOP);
+            } else if (y < Y_CHEESE_BOTTOM) {
+                th -= (Y_CHEESE_BOTTOM - y) * CHEESE_BOTTOM_SQUEEZE
+                        / (Y_CHEESE_BOTTOM - Y_CHEESE_SOLID);
+            }
+            t[y] = th;
         }
-        return th;
+        return t;
+    }
+
+    private static double cheeseThreshold(int y) {
+        return CHEESE_TH_TABLE[y];
     }
 
     /**
@@ -500,14 +547,20 @@ public final class Caves {
      * same math is used by carve() and by QA probes. Pure global function.
      */
     public double[] funnelCenter(int x, int z, int h, int y) {
+        double[] out = new double[2];
+        funnelCenterInto(x, z, h, y, out);
+        return out;
+    }
+
+    /** Allocation-free variant of {@link #funnelCenter} (out.length == 2). */
+    private void funnelCenterInto(int x, int z, int h, int y, double[] out) {
         int fb = Math.max(FUNNEL_BOTTOM_Y, h - 90);
         double fLen = Math.max(1.0, h - fb);
         double p = (double) (h - y) / fLen;
-        double cx = x + p * (9.0 * wormAAt(x, y, z)
+        out[0] = x + p * (9.0 * wormAAt(x, y, z)
                 + 6.0 * wormThAt(x, y * 0.7 + 333.3, z));
-        double cz = z + p * (9.0 * wormBAt(x, y, z)
+        out[1] = z + p * (9.0 * wormBAt(x, y, z)
                 + 6.0 * wormThAt(x + 777.7, y * 0.7, z));
-        return new double[] {cx, cz};
     }
 
     /**

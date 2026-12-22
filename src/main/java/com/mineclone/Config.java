@@ -9,6 +9,8 @@ public final class Config {
 
     // ---- Window -------------------------------------------------------------
     public static final String TITLE      = "AtlasCraft";
+    /** Game version, shown by diagnostics and the window/title screen. */
+    public static final String VERSION    = "alpha 0.2.6";
     public static final int    WIN_W      = 1280;
     public static final int    WIN_H      = 720;
 
@@ -121,13 +123,13 @@ public final class Config {
     // re-meshing run on the worker pool: the render thread only submits
     // jobs and performs the GPU upload, so more work per frame keeps the
     // world streaming in smoothly without stuttering the frame rate.
-    public static final int GEN_BUDGET_PER_FRAME  = 3; // chunks generated per frame
-    public static final int MESH_BUDGET_PER_FRAME = 4; // chunk meshes uploaded per frame
-    public static final int LIGHT_BUDGET_PER_FRAME = 4; // chunks relit per frame
+    public static final int GEN_BUDGET_PER_FRAME  = 6;  // chunks generated per frame (raised 2x for faster world loading)
+    public static final int MESH_BUDGET_PER_FRAME = 8;  // chunk meshes uploaded per frame (raised 2x for faster world loading)
+    public static final int LIGHT_BUDGET_PER_FRAME = 8; // chunks relit per frame (raised 2x for faster world loading)
 
     // ---- Networking ---------------------------------------------------------
     public static final int    NET_PORT_DEFAULT    = 25565;
-    public static final int    NET_PROTOCOL        = 3;
+    public static final int    NET_PROTOCOL        = 4;   // 4: mob-hit damage + container sync + chunk re-request
     public static final int    NET_CHUNKS_PER_PUMP = 4;   // chunk sends per client per pump
     public static final double NET_POS_INTERVAL    = 0.10; // seconds between position packets
     public static final double NET_STATE_INTERVAL  = 0.20; // player/mob state broadcast

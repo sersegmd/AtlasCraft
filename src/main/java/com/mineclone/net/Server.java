@@ -31,10 +31,15 @@ public final class Server {
         void onClientLeft(long id, String name);
         void onClientPos(long id, double x, double y, double z, float yaw, float pitch);
         /** Applies the block change to the authoritative world. Return false to reject. */
-        boolean onBlockSet(long clientId, int x, int y, int z, byte id);
+        boolean onBlockSet(long clientId, int x, int y, int z, int id);
         void onChat(long clientId, String name, String msg);
-        void onMobHit(long mobId, long clientId);
+        void onMobHit(long mobId, long clientId, int damage);
         void onRespawn(long clientId);
+        /** A7: client asks for a container snapshot (kind: 1 chest, 2 furnace). */
+        void onContainerReq(long clientId, int x, int y, int z, int kind);
+        /** A7: client edited one container slot; returns false when rejected. */
+        boolean onContainerSet(long clientId, int x, int y, int z, int kind,
+                               int slot, int id, int count, int dmg);
     }
 
     private final HostHook hook;
@@ -49,10 +54,14 @@ public final class Server {
 
     // Decoded inbound events
     record PosEvent(long id, double x, double y, double z, float yaw, float pitch) {}
-    record BlockEvent(long id, int x, int y, int z, byte block) {}
+    record BlockEvent(long id, int x, int y, int z, int block) {}
     record ChatEvent(long id, String msg) {}
-    record MobHitEvent(long id, long mobId) {}
+    record MobHitEvent(long id, long mobId, int damage) {}
     record RespawnEvent(long id) {}
+    record ChunkReqEvent(long id, int cx, int cz) {}
+    record ContainerReqEvent(long id, int x, int y, int z, int kind) {}
+    record ContainerSetEvent(long id, int x, int y, int z, int kind, int slot,
+                             int blockId, int count, int dmg) {}
     record LeftEvent(RemoteClient client) {}
     record HelloEvent(RemoteClient client) {}
 
@@ -141,12 +150,39 @@ public final class Server {
                     }
                     case Packet.C_BLOCK -> {
                         int x = r.readInt(), y = r.readInt(), z = r.readInt();
-                        byte bid = r.readByte();
+                        int bid = r.readUnsignedShort();   // W1: widened id
                         inbound.add(new BlockEvent(id, x, y, z, bid));
                     }
-                    case Packet.C_CHAT -> inbound.add(new ChatEvent(id, r.readUTF()));
-                    case Packet.C_MOB_HIT -> inbound.add(new MobHitEvent(id, r.readLong()));
+                    case Packet.C_CHAT -> {
+                        // E2: bound chat length and rate
+                        String msg = r.readUTF();
+                        if (client.chatBudget > 0) {
+                            client.chatBudget--;
+                            if (msg.length() > 256) msg = msg.substring(0, 256);
+                            inbound.add(new ChatEvent(id, msg));
+                        }
+                    }
+                    case Packet.C_MOB_HIT ->
+                            inbound.add(new MobHitEvent(id, r.readLong(), r.readInt()));
                     case Packet.C_RESPAWN -> inbound.add(new RespawnEvent(id));
+                    case Packet.C_CHUNK_REQ -> {
+                        int cx = r.readInt(), cz = r.readInt();
+                        inbound.add(new ChunkReqEvent(id, cx, cz));
+                    }
+                    case Packet.C_CONTAINER_REQ -> {
+                        int x = r.readInt(), y = r.readInt(), z = r.readInt();
+                        int kind = r.readUnsignedByte();
+                        inbound.add(new ContainerReqEvent(id, x, y, z, kind));
+                    }
+                    case Packet.C_CONTAINER_SET -> {
+                        int x = r.readInt(), y = r.readInt(), z = r.readInt();
+                        int kind = r.readUnsignedByte();
+                        int slot = r.readInt();
+                        int bid = r.readUnsignedShort();   // W1: widened id
+                        int cnt = r.readInt();
+                        int dmg = r.readInt();
+                        inbound.add(new ContainerSetEvent(id, x, y, z, kind, slot, bid, cnt, dmg));
+                    }
                     default -> { /* unknown opcode: ignore for forward-compat */ }
                 }
             }
@@ -160,10 +196,11 @@ public final class Server {
 
     /**
      * Called every frame by the host game: applies inbound events and
-     * streams chunks + periodic state to clients.
-     */
-    public void pump() {
+     * streams chunks + periodic state to clients. D3: dt is the REAL frame
+     * time, not an assumed 1/60 (timers used to run 2.4x fast on 144 Hz). */
+    public void pump(double dt) {
         if (socket == null || socket.isClosed()) return;
+        if (dt <= 0 || dt > 1.0) dt = 1.0 / 60.0;
 
         // 1) inbound events
         Object ev;
@@ -181,15 +218,45 @@ public final class Server {
                     hook.onClientPos(e.id(), e.x(), e.y(), e.z(), e.yaw(), e.pitch());
                 }
             } else if (ev instanceof BlockEvent e) {
-                boolean applied = hook.onBlockSet(e.id(), e.x(), e.y(), e.z(), e.block());
+                // E1: reject edits from far outside vanilla reach
+                RemoteClient src = byId(e.id());
+                boolean inReach = false;
+                if (src != null && src.hasPos) {
+                    double dx = (e.x() + 0.5) - src.x, dy = (e.y() + 0.5) - src.y,
+                            dz = (e.z() + 0.5) - src.z;
+                    inReach = Math.sqrt(dx * dx + dy * dy + dz * dz)
+                            <= Config.REACH + 2.0;
+                }
+                boolean applied = inReach && hook.onBlockSet(e.id(), e.x(), e.y(), e.z(), e.block());
+                // slack = REACH + 2: tolerates position-packet latency on a
+                // moving player while still rejecting far-range edits
+                if (!applied && src != null) {
+                    System.out.println("[server] rejected far edit from " + src.name
+                            + " at " + e.x() + "," + e.y() + "," + e.z());
+                }
                 if (applied) broadcastBlock(e.x(), e.y(), e.z(), e.block());
             } else if (ev instanceof ChatEvent e) {
                 RemoteClient rc = byId(e.id());
                 if (rc != null) hook.onChat(e.id(), rc.name, e.msg());
             } else if (ev instanceof MobHitEvent e) {
-                hook.onMobHit(e.mobId(), e.id());
+                hook.onMobHit(e.mobId(), e.id(), e.damage());
             } else if (ev instanceof RespawnEvent e) {
                 hook.onRespawn(e.id());
+            } else if (ev instanceof ChunkReqEvent e) {
+                // A8: the client unloaded this chunk and asks again - clear the
+                // "already sent" mark and push a fresh copy if we have it.
+                RemoteClient rc = byId(e.id());
+                if (rc != null) {
+                    rc.sentChunks.remove(RemoteClient.ChunkKey.make(e.cx(), e.cz()));
+                    com.mineclone.world.Chunk c = hook.world().getChunk(e.cx(), e.cz());
+                    if (c != null) rc.sendChunk(e.cx(), e.cz(), c);
+                }
+            } else if (ev instanceof ContainerReqEvent e) {
+                hook.onContainerReq(e.id(), e.x(), e.y(), e.z(), e.kind());
+            } else if (ev instanceof ContainerSetEvent e) {
+                boolean applied = hook.onContainerSet(e.id(), e.x(), e.y(), e.z(),
+                        e.kind(), e.slot(), e.blockId(), e.count(), e.dmg());
+                if (applied) broadcastContainer(e.x(), e.y(), e.z(), e.kind());
             } else if (ev instanceof LeftEvent e) {
                 synchronized (clients) { clients.remove(e.client); }
                 hook.onClientLeft(e.client.id, e.client.name);
@@ -199,7 +266,10 @@ public final class Server {
 
         // 2) chunk streaming per client
         for (RemoteClient rc : clients()) {
-            rc.chunkSendTimer -= 1.0 / 60.0; // pump is called every frame
+            // E1: refill per-second event budgets
+            rc.blockBudget = Math.min(24, rc.blockBudget + 1);
+            rc.chatBudget = Math.min(6, rc.chatBudget + 1);
+            rc.chunkSendTimer -= dt;
             if (rc.hasPos && rc.chunkSendTimer <= 0) {
                 rc.chunkSendTimer = 0.1;
                 sendMissingChunks(rc);
@@ -207,7 +277,7 @@ public final class Server {
         }
 
         // 3) periodic time broadcast
-        timeTimer -= 1.0 / 60.0;
+        timeTimer -= dt;
         if (timeTimer <= 0) {
             timeTimer = Config.NET_TIME_INTERVAL;
             broadcastTime();
@@ -238,12 +308,27 @@ public final class Server {
 
     // ---- Broadcasts (called by the host game) --------------------------------
 
-    public void broadcastBlock(int x, int y, int z, byte id) {
+    public void broadcastBlock(int x, int y, int z, int id) {
         for (RemoteClient rc : clients()) rc.sendBlockSet(x, y, z, id);
     }
 
     public void broadcastChat(String name, String msg) {
         for (RemoteClient rc : clients()) rc.sendChat(name, msg);
+    }
+
+    /** A7: pushes the current contents of one container to every client. */
+    public void broadcastContainer(int x, int y, int z, int kind) {
+        com.mineclone.world.World w = hook.world();
+        if (kind == 2) {
+            com.mineclone.world.World.FurnaceState f = w.furnaceAt(x, y, z);
+            com.mineclone.inventory.ItemStack[] slots = {f.input, f.fuel, f.output};
+            for (RemoteClient rc : clients())
+                rc.sendContainer(x, y, z, kind, slots, f.burnSeconds, f.burnMax, f.cookSeconds);
+        } else {
+            com.mineclone.inventory.ItemStack[] slots = w.chestAt(x, y, z);
+            for (RemoteClient rc : clients())
+                rc.sendContainer(x, y, z, kind, slots, 0, 0, 0);
+        }
     }
 
     public void broadcastMobs(List<MobState> mobs) {

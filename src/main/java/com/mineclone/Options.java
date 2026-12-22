@@ -35,6 +35,9 @@ public final class Options {
     private int guiScale       = 0;                  // 0 = auto, else 1..4 (classic GUI scale)
     private boolean fullscreen = false;
 
+    /** Vanilla "Allow Cheats" toggle (OFF by default, like a fresh world). */
+    private boolean allowCheats = false;
+
     // ---- Sound volumes (0..1) - spec section 4 --------------------------------
     private float masterVol  = 1f;
     private float musicVol   = 1f;
@@ -53,9 +56,37 @@ public final class Options {
     // ---- Key bindings (configurable, spec section 11) -------------------------
     private final Map<String, Integer> keys = new LinkedHashMap<>();
 
-    public static final int RD_MIN = 2, RD_MAX = 14;
+    public static final int RD_MIN = 2, RD_MAX = 128;
     public static final float FOV_MIN = 55f, FOV_MAX = 110f;
     public static final float SENS_MIN = 0.02f, SENS_MAX = 0.60f;
+
+    /** Slider fraction (0..1) for a render-distance value. Piecewise so the
+     *  everyday 2..32 range gets the first 60% of the track and the
+     *  memory-hungry 32..128 range the last 40%. */
+    public static float rdSliderT(int rd) {
+        if (rd <= 32) return (rd - RD_MIN) / 30f * 0.6f;
+        return 0.6f + (rd - 32) / 96f * 0.4f;
+    }
+
+    /** Inverse of {@link #rdSliderT} for slider dragging. */
+    public static int rdFromSliderT(float t) {
+        t = Math.max(0f, Math.min(1f, t));
+        if (t <= 0.6f) return Math.round(RD_MIN + (t / 0.6f) * (32 - RD_MIN));
+        return Math.round(32 + ((t - 0.6f) / 0.4f) * (RD_MAX - 32));
+    }
+
+    /**
+     * Memory-honest render-distance cap: a streamed chunk costs roughly
+     * 100 KB of heap (blocks + light + mesh) and the loaded area is a
+     * circle, so 75% of the max heap buys pi*r^2 chunks. The full 128-chunk
+     * slider needs about 8 GB - launch with java -Xmx8G for the whole range.
+     */
+    public static int heapCapRd() {
+        double budget = Runtime.getRuntime().maxMemory() * 0.75;
+        double bytesPerChunk = 100.0 * 1024;
+        int cap = (int) Math.sqrt(budget / bytesPerChunk / Math.PI);
+        return Math.max(RD_MIN, Math.min(RD_MAX, cap));
+    }
 
     private static final Path FILE = Path.of("options.txt");
 
@@ -142,6 +173,15 @@ public final class Options {
 
     public void setFullscreen(boolean b) {
         fullscreen = b;
+    }
+
+    /** Vanilla "Allow Cheats" world option (default OFF). */
+    public boolean allowCheats() {
+        return allowCheats;
+    }
+
+    public void setAllowCheats(boolean b) {
+        allowCheats = b;
     }
 
     // ---- Sound volumes ---------------------------------------------------------
@@ -337,6 +377,7 @@ public final class Options {
                         case "fullscreen" -> fullscreen = Boolean.parseBoolean(v);
                         case "fancygraphics" -> fancyGraphics = Boolean.parseBoolean(v);
                         case "viewbobbing" -> viewBobbing = Boolean.parseBoolean(v);
+                        case "allowcheats" -> allowCheats = Boolean.parseBoolean(v);
                         case "mastervolume" -> setMasterVolume(Float.parseFloat(v));
                         case "musicvolume" -> setMusicVolume(Float.parseFloat(v));
                         case "weathervolume" -> setWeatherVolume(Float.parseFloat(v));
@@ -374,6 +415,7 @@ public final class Options {
         kv.put("fullscreen", String.valueOf(fullscreen));
         kv.put("fancyGraphics", String.valueOf(fancyGraphics));
         kv.put("viewBobbing", String.valueOf(viewBobbing));
+        kv.put("allowCheats", String.valueOf(allowCheats));
         kv.put("masterVolume", String.valueOf(masterVol));
         kv.put("musicVolume", String.valueOf(musicVol));
         kv.put("weatherVolume", String.valueOf(weatherVol));

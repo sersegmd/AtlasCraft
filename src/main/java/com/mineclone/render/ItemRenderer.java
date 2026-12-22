@@ -125,34 +125,61 @@ public final class ItemRenderer {
 
     /** Draws any inventory id: textured cube for full blocks, extruded
      *  sprite for everything else (items, torches, plants, food).
-     *  Item ids >= 128 wrap negative in the signed byte - go unsigned. */
-    public void drawModel(Matrix4f model, byte id, float bright) {
-        int u = id & 0xFF;
-        if (u == 0) return;
-        if (u < Block.COUNT && Block.by(id).shape == Block.SHAPE_CUBE
+     *  W1: ids are plain ints (the old unsigned-byte dance is gone). */
+    public void drawModel(Matrix4f model, int id, float bright) {
+        if (id == 0) return;
+        if (Block.by(id).shape == Block.SHAPE_CUBE
                 && Block.by(id).texTop >= 0) {
             drawCube(model, id, bright);
-        } else if (u >= Block.COUNT) {
-            int tile = com.mineclone.inventory.Items.iconTile(id);
-            if (tile < 0) return;
-            drawSprite(model, tile, bright);
         } else {
-            // a block id without a cube model (plants, torch, fluids...):
-            // render as flat sprite icon
+            // non-cube (items, plants, torch, fluids...): flat sprite icon
             int tile = com.mineclone.inventory.Items.iconTile(id);
             if (tile < 0) return;
             drawSprite(model, tile, bright);
         }
     }
 
-    public void drawCube(Matrix4f model, byte blockId, float bright) {
-        Mesh m = cubes.computeIfAbsent(blockId & 0xFF, k -> buildCube(blockId));
+    public void drawCube(Matrix4f model, int blockId, float bright) {
+        Mesh m = cubes.computeIfAbsent(blockId, k -> buildCube(blockId));
         draw(m, model, bright, true);
     }
 
     public void drawSprite(Matrix4f model, int tile, float bright) {
         Mesh m = sprites.computeIfAbsent(tile, t -> buildSprite(t));
         draw(m, model, bright, false);   // double-sided: visible from behind
+    }
+
+    // ---- R3-B held-item special cases ----------------------------------------
+    //  New-wave items (trident/crossbow/shield/elytra/fishing rod) already get
+    //  their baked icons through Items.spriteTile(...) and draw as extruded
+    //  sprites via drawModel; drawHeld only tweaks the per-item proportions so
+    //  the long trident / wide shield read correctly in the hand. Sprite -1
+    //  (procedural-fallback items) degrades gracefully: drawModel skips them.
+
+    /** Per-id held-model scale tweaks (x = along the sprite width). */
+    private static float heldScaleX(int id) {
+        return switch (id) {
+            case com.mineclone.inventory.Items.TRIDENT -> 1.35f;   // long pole
+            case com.mineclone.inventory.Items.SHIELD -> 1.5f;     // broad face
+            case com.mineclone.inventory.Items.FISHING_ROD -> 1.25f;
+            case com.mineclone.inventory.Items.ELYTRA -> 1.4f;
+            default -> 1f;
+        };
+    }
+
+    /**
+     * Draws a held item with its R3-B proportion tweaks. Call instead of
+     * {@link #drawModel} wherever the PLAYER's held item is rendered
+     * (first-person hand / third-person attach point).
+     */
+    public void drawHeld(Matrix4f model, int id, float bright) {
+        if (id == 0) return;
+        float sx = heldScaleX(id);
+        if (sx != 1f) {
+            drawModel(new Matrix4f(model).scale(sx, 1f, 1f), id, bright);
+        } else {
+            drawModel(model, id, bright);
+        }
     }
 
     private void draw(Mesh m, Matrix4f model, float bright, boolean cull) {
@@ -213,7 +240,7 @@ public final class ItemRenderer {
 
     // ---- Cube mesh (unit cube centered at origin, per-face tiles) ---------------
 
-    private Mesh buildCube(byte blockId) {
+    private Mesh buildCube(int blockId) {
         Block b = Block.by(blockId);
         int[] tiles = { b.texTop, b.texBottom, b.texEast, b.texWest, b.texNorth, b.texSouth };
         float[] shade = {1.0f, 0.5f, 0.6f, 0.6f, 0.8f, 0.8f};

@@ -29,6 +29,9 @@ public final class Player {
     public boolean inLava;           // any lava at feet or eye (spec section 5)
     public boolean inLadder;         // body overlaps a ladder cell (climbing)
     public boolean sneaking;         // shift while grounded: slower, lower camera
+    /** Walk/sprint speed multiplier from potion effects (Speed = 1.3).
+     *  Synced by the game each tick from Vitals.effectSpeed. */
+    public double speedMultiplier = 1.0;
     /** How deep the body is under water: 0 dry, 0.3 feet, 0.6 waist,
      *  1.0 fully submerged (drives the swim pose vs. the wade cycle). */
     public float submersion;
@@ -152,6 +155,7 @@ public final class Player {
             speed = in.sprint ? Config.FLY_SPRINT_SPEED : Config.FLY_SPEED;
         } else {
             speed = in.sprint ? Config.SPRINT_SPEED : Config.WALK_SPEED;
+            speed *= speedMultiplier;             // Speed potion (+30%)
             if (inWater) speed *= 0.55;           // reduced speed in water (spec section 5)
             if (inLava)  speed *= 0.35;           // lava is even harder to wade through
             if (inLadder) speed *= 0.45;          // climbing is slow

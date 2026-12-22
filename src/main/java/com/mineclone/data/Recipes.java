@@ -15,7 +15,8 @@ import java.util.Set;
  * via bounding-box trimming), shapeless recipes, smelting and fuel values.
  * Everything is loaded once from data/recipes.json; ingredient specs accept
  * a plain id, a list of alternative ids, or a "#tag" reference resolved
- * through {@link Tags}. Ids are unsigned bytes (0..255) throughout.
+ * through {@link Tags}. Ids are plain ints (W1 widened space, 0..65535);
+ * json ids may exceed the old byte range.
  *
  * Matching works on any grid size: recipes are compared against the
  * bounding box of the non-empty cells, so a 1x1 planks recipe matches
@@ -35,10 +36,10 @@ final class Recipes {
     private static final class Shaped {
         final int w, h;
         final List<Set<Integer>> cells;
-        final byte outId;
+        final int outId;
         final int outCount;
 
-        Shaped(int w, int h, List<Set<Integer>> cells, byte outId, int outCount) {
+        Shaped(int w, int h, List<Set<Integer>> cells, int outId, int outCount) {
             this.w = w;
             this.h = h;
             this.cells = cells;
@@ -50,10 +51,10 @@ final class Recipes {
     /** Shapeless recipe: multiset of ingredient alternatives. */
     private static final class Shapeless {
         final List<Set<Integer>> ingredients;
-        final byte outId;
+        final int outId;
         final int outCount;
 
-        Shapeless(List<Set<Integer>> ingredients, byte outId, int outCount) {
+        Shapeless(List<Set<Integer>> ingredients, int outId, int outCount) {
             this.ingredients = ingredients;
             this.outId = outId;
             this.outCount = outCount;
@@ -61,10 +62,10 @@ final class Recipes {
     }
 
     private static final class Smelt {
-        final byte out;
+        final int out;
         final int count;
 
-        Smelt(byte out, int count) {
+        Smelt(int out, int count) {
             this.out = out;
             this.count = count;
         }
@@ -87,7 +88,7 @@ final class Recipes {
             int w = pattern.get(0).length();
             Map<String, Object> key = Data.asMap(r.get("key"));
             Map<String, Object> result = Data.asMap(r.get("result"));
-            byte outId = (byte) Data.asId(result.get("id"));
+            int outId = id(result.get("id"));
             int outCount = Data.asInt(result.get("count"), 1);
             List<Set<Integer>> cells = new ArrayList<>(w * h);
             for (String row : pattern) {
@@ -109,7 +110,7 @@ final class Recipes {
         for (Object o : Data.asList(root.get("shapeless"))) {
             Map<String, Object> r = Data.asMap(o);
             Map<String, Object> result = Data.asMap(r.get("result"));
-            byte outId = (byte) Data.asId(result.get("id"));
+            int outId = id(result.get("id"));
             int outCount = Data.asInt(result.get("count"), 1);
             List<Set<Integer>> ingredients = new ArrayList<>();
             for (Object spec : Data.asList(r.get("ingredients"))) {
@@ -122,18 +123,28 @@ final class Recipes {
 
         for (Object o : Data.asList(root.get("smelting"))) {
             Map<String, Object> r = Data.asMap(o);
-            int in = Data.asId(r.get("in"));
-            byte out = (byte) Data.asId(r.get("out"));
+            int in = id(r.get("in"));
+            int out = id(r.get("out"));
             int count = Data.asInt(r.get("count"), 1);
             if (in != 0 && out != 0) SMELTING.put(in, new Smelt(out, count));
         }
 
         for (Object o : Data.asList(root.get("fuel"))) {
             Map<String, Object> r = Data.asMap(o);
-            int id = Data.asId(r.get("id"));
+            int id = id(r.get("id"));
             float secs = (float) Data.asDouble(r.get("seconds"), 0);
             if (id != 0 && secs > 0) FUEL.put(id, secs);
         }
+    }
+
+    /**
+     * Id stored in JSON as a plain unsigned game id (0..65535). The shared
+     * {@code Data.asId} helper normalizes to the LEGACY 0..255 byte range,
+     * which silently wrapped every R3 wave id (trident 315 -> 59, ender chest
+     * 311 -> 55, ...); recipes must keep the widened W1 id space.
+     */
+    private static int id(Object o) {
+        return o instanceof Number ? (((Number) o).intValue() & 0xFFFF) : 0;
     }
 
     /** One ingredient spec: id, "#tag", or a list of alternatives. */
@@ -144,12 +155,12 @@ final class Recipes {
                 out.addAll(Tags.any(s.substring(1)));
             } else {
                 try {
-                    out.add(Integer.parseInt(s) & 0xFF);
+                    out.add(Integer.parseInt(s));   // W1: ids may exceed 255
                 } catch (NumberFormatException ignored) {
                 }
             }
         } else if (spec instanceof Number) {
-            out.add(((Number) spec).intValue() & 0xFF);
+            out.add(((Number) spec).intValue());
         } else if (spec instanceof List) {
             for (Object o : Data.asList(spec)) addIngredient(o, out);
         }
@@ -189,7 +200,7 @@ final class Recipes {
         for (int r = 0; r < h; r++) {
             for (int c = 0; c < w; c++) {
                 ItemStack s = grid[(r + minR) * gridW + (c + minC)];
-                ids[r * w + c] = s == null || s.isEmpty() ? 0 : (s.id & 0xFF);
+                ids[r * w + c] = s == null || s.isEmpty() ? 0 : s.id;
             }
         }
 
@@ -246,23 +257,23 @@ final class Recipes {
     // ---- smelting + fuel ------------------------------------------------------------
 
     /** Smelter output id for an input id, or Block.AIR when not smeltable. */
-    static byte smeltResult(byte inputId) {
+    static int smeltResult(int inputId) {
         ensure();
-        Smelt s = SMELTING.get(inputId & 0xFF);
+        Smelt s = SMELTING.get(inputId);
         return s == null ? Block.AIR : s.out;
     }
 
     /** Items produced per smelt (1 = vanilla; 0 when not smeltable). */
-    static int smeltCount(byte inputId) {
+    static int smeltCount(int inputId) {
         ensure();
-        Smelt s = SMELTING.get(inputId & 0xFF);
+        Smelt s = SMELTING.get(inputId);
         return s == null ? 0 : s.count;
     }
 
     /** Seconds of furnace burn time a fuel item provides (0 = not fuel). */
-    static float fuelSeconds(byte fuelId) {
+    static float fuelSeconds(int fuelId) {
         ensure();
-        Float secs = FUEL.get(fuelId & 0xFF);
+        Float secs = FUEL.get(fuelId);
         return secs == null ? 0f : secs;
     }
 }

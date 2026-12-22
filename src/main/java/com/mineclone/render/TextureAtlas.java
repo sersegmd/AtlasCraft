@@ -385,10 +385,67 @@ public final class TextureAtlas {
     public static final int T_P_SWEEP_0       = 384;  // + 0..3
     public static final int T_P_ANGRY         = 388;
 
+    // ---- 26.2 redstone 2.0 / brewing / minecarts (procedural, 389..415) ------
+    // Hand-drawn 16x16 pixel tiles for the piston/repeater/observer/rail
+    // family, the brewing + enchanting stations and the new item sprites
+    // (minecart, bottles, potions, sugar, filled buckets). Pure procedural
+    // painters like the chest/spawner tiles - no new asset files.
+    public static final int T_PISTON          = 389;  // wooden push face
+    public static final int T_PISTON_STICKY   = 390;  // face with slime dots
+    public static final int T_PISTON_HEAD     = 391;  // stone body + wood plate band
+    public static final int T_REPEATER        = 392;  // stone slab + torch marks
+    public static final int T_REPEATER_ON     = 393;  // torches lit
+    public static final int T_OBSERVER        = 394;  // stone with red "eye"
+    public static final int T_OBSERVER_ON     = 395;  // eye glowing
+    public static final int T_COMPARATOR      = 396;  // slab + torches + notch
+    public static final int T_COMPARATOR_ON   = 397;  // torches lit
+    public static final int T_REDSTONE_LAMP   = 398;  // brown-red lattice
+    public static final int T_REDSTONE_LAMP_ON= 399;  // bright glowing lattice
+    public static final int T_RAIL            = 400;  // thin metal bars + ties
+    public static final int T_RAIL_POWERED    = 401;  // bars + red glow
+    public static final int T_RAIL_DETECTOR   = 402;  // bars + red top bar
+    public static final int T_BREWING_STAND   = 403;  // gray stand + orange flames
+    public static final int T_ENCHANT_TABLE   = 404;  // obsidian base + book + glow
+    public static final int T_MINECART        = 405;  // dark cart + wheel pairs
+    public static final int T_GLASS_BOTTLE    = 406;  // empty bottle
+    public static final int T_POTION_WATER    = 407;  // bottle + blue liquid
+    public static final int T_POTION_SPEED    = 408;  // bottle + cyan liquid
+    public static final int T_POTION_STRENGTH = 409;  // bottle + orange-red liquid
+    public static final int T_POTION_REGEN    = 410;  // bottle + pink liquid
+    public static final int T_POTION_NIGHT_VISION = 411; // bottle + navy liquid
+    public static final int T_POTION_FIRE_RES = 412;  // bottle + orange liquid
+    public static final int T_SUGAR           = 413;  // white powder pile
+    public static final int T_WATER_BUCKET    = 414;  // vanilla bucket + water
+    public static final int T_LAVA_BUCKET     = 415;  // vanilla bucket + lava
+
+    // ---- V1 real-texture wave (baked by scripts/bake_mc_atlas.py, 3276..3291)
+    // REAL item-icon tiles inside atlas_real.png (ids 3000+ are pasted over
+    // the procedural canvas by pasteRealAtlas, so ui.texQuad renders them
+    // straight from the main atlas). These replace the procedural painters
+    // above as the Items.REG sprites of the 26.2 items and back the five V1
+    // reclaimed-slot items. The 389..415 painters stay intact: the headless
+    // selftest baseline and the T_LAST scan below still cover them.
+    public static final int T_R_MINECART        = 3276;
+    public static final int T_R_SUGAR           = 3277;
+    public static final int T_R_GLASS_BOTTLE    = 3278;
+    public static final int T_R_WATER_BUCKET    = 3279;
+    public static final int T_R_LAVA_BUCKET     = 3280;
+    public static final int T_R_POTION_WATER    = 3281;
+    public static final int T_R_POTION_SPEED    = 3282;
+    public static final int T_R_POTION_STRENGTH = 3283;
+    public static final int T_R_POTION_REGEN    = 3284;
+    public static final int T_R_POTION_NIGHT_VISION = 3285;
+    public static final int T_R_POTION_FIRE_RES     = 3286;
+    public static final int T_R_IRON_NUGGET     = 3287;
+    public static final int T_R_GOLD_NUGGET     = 3288;
+    public static final int T_R_BLAZE_ROD       = 3289;
+    public static final int T_R_SLIME_BALL      = 3290;
+    public static final int T_R_ENDER_PEARL     = 3291;
+
     public static final int T_LAST_REAL        = T_P_ANGRY;
 
     /** Highest tile id that must be painted (selftest scans up to here). */
-    public static final int T_LAST = T_LAST_REAL;
+    public static final int T_LAST = T_LAVA_BUCKET;
 
     /** Sprite tile of the spawn egg for a Mob.Type ordinal. Mob.Type order is
      *  {PIG, ZOMBIE, SHEEP, CREEPER, COW, CHICKEN, SKELETON, SPIDER, WOLF,
@@ -1902,6 +1959,34 @@ public final class TextureAtlas {
             case T_COMP_FRONT: return computerFrontPx(px, py, t);
             case T_COMP_SIDE:  return computerSidePx(px, py, t);
             case T_COMP_TOP:   return computerTopPx(px, py, t);
+            // ---- 26.2 redstone 2.0 / brewing / minecarts -------------------------
+            case T_PISTON:        return pistonFacePx(px, py, t, false);
+            case T_PISTON_STICKY: return pistonFacePx(px, py, t, true);
+            case T_PISTON_HEAD:   return pistonSidePx(px, py, t);
+            case T_REPEATER:      return redstoneTilePx(px, py, t, false, false);
+            case T_REPEATER_ON:   return redstoneTilePx(px, py, t, true, false);
+            case T_COMPARATOR:    return redstoneTilePx(px, py, t, false, true);
+            case T_COMPARATOR_ON: return redstoneTilePx(px, py, t, true, true);
+            case T_OBSERVER:      return observerPx(px, py, t, false);
+            case T_OBSERVER_ON:   return observerPx(px, py, t, true);
+            case T_REDSTONE_LAMP:    return redstoneLampPx(px, py, t, false);
+            case T_REDSTONE_LAMP_ON: return redstoneLampPx(px, py, t, true);
+            case T_RAIL:          return railPx(px, py, t, 0);
+            case T_RAIL_POWERED:  return railPx(px, py, t, 1);
+            case T_RAIL_DETECTOR: return railPx(px, py, t, 2);
+            case T_BREWING_STAND: return brewingStandPx(px, py, t);
+            case T_ENCHANT_TABLE: return enchantTablePx(px, py, t);
+            case T_MINECART:      return minecartPx(px, py, t);
+            case T_GLASS_BOTTLE:    return bottlePx(px, py, t, null);
+            case T_POTION_WATER:    return bottlePx(px, py, t, new int[] {56, 92, 220});
+            case T_POTION_SPEED:    return bottlePx(px, py, t, new int[] {110, 226, 236});
+            case T_POTION_STRENGTH: return bottlePx(px, py, t, new int[] {232, 88, 28});
+            case T_POTION_REGEN:    return bottlePx(px, py, t, new int[] {236, 118, 170});
+            case T_POTION_NIGHT_VISION: return bottlePx(px, py, t, new int[] {26, 34, 108});
+            case T_POTION_FIRE_RES: return bottlePx(px, py, t, new int[] {244, 146, 34});
+            case T_SUGAR:         return sugarPx(px, py, t);
+            case T_WATER_BUCKET:  return bucketPx(px, py, t, false);
+            case T_LAVA_BUCKET:   return bucketPx(px, py, t, true);
             case T_IRON_INGOT: {
                 // classic silver ingot bar (matches the gold one's shape)
                 int n = rnd(px, py, t, 13) - 6;
@@ -2030,6 +2115,231 @@ public final class TextureAtlas {
         if (border) return new int[] {58 + n, 42 + n / 2, 26, 255};
         int band = (py % 5 == 0) ? -12 : 0;
         return new int[] {156 + n + band, 112 + n + band, 62 + n / 2 + band, 255};
+    }
+
+    // ---- 26.2 redstone / brewing / minecart painters --------------------------
+
+    /** Piston push face: a warm wooden plate inside a stone frame; the
+     *  sticky variant carries green slime dots in the corners (vanilla). */
+    private static int[] pistonFacePx(int px, int py, int t, boolean sticky) {
+        int n = rnd(px, py, t, 13) - 6;
+        boolean frame = px == 0 || px == 15 || py == 0 || py == 15;
+        if (frame) return stonePx(px, py, t);
+        boolean seam = (py % 4 == 0) || ((px + (py / 4) * 5) % 16 == 0);
+        if (sticky && (px % 4 == 1) && (py % 4 == 2)) {          // slime dots
+            return new int[] {96 + n, 196 + n, 68 + n, 255};
+        }
+        if (seam) return new int[] {120 + n, 88 + n, 48 + n, 255};
+        return new int[] {176 + n, 138 + n, 84 + n, 255};
+    }
+
+    /** Piston head / side: stone body with a wooden plate band along the top
+     *  edge (the pushed face) and a dark seam under it. */
+    private static int[] pistonSidePx(int px, int py, int t) {
+        if (py >= 12) return pistonFacePx(px, py, t, false);     // wood plate
+        if (py == 11) return new int[] {64, 52, 36, 255};        // seam
+        int n = rnd(px, py, t, 11) - 5;
+        int blob = (int) (smooth(px, py, t + 3, 5) * 18) - 9;
+        int v = 122 + blob + n;
+        return new int[] {v, v, v + 3, 255};
+    }
+
+    /** Repeater/comparator tile: a smooth stone slab with two little redstone
+     *  torches (unlit = dark red tops, lit = glowing hot tips). The
+     *  comparator variant adds the comparison notch between the torches. */
+    private static int[] redstoneTilePx(int px, int py, int t, boolean lit, boolean comparator) {
+        int[] slab = stonePx(px, py, t);
+        // slightly raised slab look: brighten everything a touch
+        int[] c = {Math.min(255, slab[0] + 12), Math.min(255, slab[1] + 12),
+                Math.min(255, slab[2] + 12), 255};
+        boolean torchL = px >= 4 && px <= 5 && py >= 9;
+        boolean torchR = px >= 10 && px <= 11 && py >= 9;
+        if (comparator && px >= 6 && px <= 9 && py == 12) {
+            return new int[] {88, 84, 86, 255};                  // subtract notch
+        }
+        if (torchL || torchR) {
+            int n = rnd(px, py, t, 11) - 5;
+            if (py >= 14) {                                      // torch tip
+                return lit ? new int[] {255, 190 + n, 90, 255}
+                           : new int[] {150 + n, 40 + n / 2, 30, 255};
+            }
+            return new int[] {96 + n, 30 + n / 2, 26, 255};      // torch stick
+        }
+        return c;
+    }
+
+    /** Observer tile: stone cube face with the red "eye" square; the ON
+     *  state is the mid-pulse flash with a glowing hot eye. */
+    private static int[] observerPx(int px, int py, int t, boolean on) {
+        int[] c = pistonSidePx(px, py, t);
+        if (px >= 5 && px <= 10 && py >= 5 && py <= 10) {
+            boolean rim = px == 5 || px == 10 || py == 5 || py == 10;
+            int n = rnd(px, py, t, 11) - 5;
+            if (rim) return on ? new int[] {60, 22, 18, 255} : new int[] {44, 34, 32, 255};
+            if (px >= 7 && px <= 8 && py >= 7 && py <= 8) {
+                return on ? new int[] {255, 120 + n, 70, 255}    // hot core
+                          : new int[] {176 + n, 44, 38, 255};    // idle pupil
+            }
+            return on ? new int[] {220 + n, 70, 44, 255}
+                      : new int[] {128 + n, 40, 36, 255};        // iris
+        }
+        return c;
+    }
+
+    /** Redstone lamp lattice: brown-red crosshatch when off, bright glowing
+     *  yellow honeycomb when powered (vanilla lit look). */
+    private static int[] redstoneLampPx(int px, int py, int t, boolean lit) {
+        int n = rnd(px, py, t, 13) - 6;
+        boolean lattice = (px % 3 == 0) || (py % 3 == 0);
+        if (lit) {
+            int glow = lattice ? 0 : 26;
+            return new int[] {255, 214 + glow / 2 + n / 2, 96 + glow + n, 255};
+        }
+        return lattice ? new int[] {96 + n, 58 + n, 34 + n, 255}
+                       : new int[] {148 + n, 90 + n, 52 + n, 255};
+    }
+
+    /** Minecart track: two thin metal rails over wooden ties on a transparent
+     *  background. kind 1 = powered (red glow up the middle), kind 2 =
+     *  detector (red bar along the rendered top edge). py = 0 is the ground
+     *  line like the rest of the atlas. */
+    private static int[] railPx(int px, int py, int t, int kind) {
+        boolean tie = (py % 4) < 2 && px >= 1 && px <= 14;
+        boolean railBar = (px >= 2 && px <= 3) || (px >= 12 && px <= 13);
+        int n = rnd(px, py, t, 11) - 5;
+        if (kind == 2 && py >= 13) return new int[] {200 + n, 30, 26, 255}; // detector bar
+        if (kind == 1 && px >= 6 && px <= 9 && py >= 4) {
+            return new int[] {232 + n, 60, 40, 255};             // powered glow
+        }
+        if (railBar) {
+            int v = (px == 3 || px == 13) ? 148 : 186;           // shaded edge
+            return new int[] {v + n, v + n, v + n + 4, 255};
+        }
+        if (tie) return new int[] {112 + n, 78 + n, 44 + n, 255};
+        return new int[] {0, 0, 0, 0};
+    }
+
+    /** Brewing stand: a slim gray rod over a cross base with flickering
+     *  orange flames at the foot (transparent background). */
+    private static int[] brewingStandPx(int px, int py, int t) {
+        int n = rnd(px, py, t, 11) - 5;
+        boolean rod = (px == 7 || px == 8) && py >= 4 && py <= 14;
+        boolean arm = py >= 6 && py <= 7 && ((px >= 4 && px <= 6) || (px >= 9 && px <= 11));
+        boolean base = py <= 2 && px >= 3 && px <= 12;
+        if (base || (py == 3 && px >= 5 && px <= 10)) {
+            return new int[] {118 + n, 118 + n, 122 + n, 255};
+        }
+        if (rod || arm) {
+            int v = (px == 8 || py == 7) ? 138 : 104;            // lit side
+            return new int[] {v + n, v + n, v + n + 4, 255};
+        }
+        if (py <= 3 && px >= 5 && px <= 10) {                    // flames
+            int f = (animPhase / 8) % 4;
+            if (rnd(px, py, t + f, 100) < 70) {
+                return py == 0 ? new int[] {255, 200, 70, 255}
+                               : new int[] {248, 140 + n, 30, 255};
+            }
+        }
+        return new int[] {0, 0, 0, 0};
+    }
+
+    /** Enchanting table top: dark obsidian slab framing an open book with a
+     *  red glow rising around the pages (vanilla silhouette). */
+    private static int[] enchantTablePx(int px, int py, int t) {
+        int n = rnd(px, py, t, 11) - 5;
+        if (px == 0 || px == 15 || py == 0 || py == 15) {
+            return new int[] {22 + n, 18 + n, 30 + n, 255};      // obsidian frame
+        }
+        double d = Math.hypot(px - 7.5, py - 7.5);
+        if (d > 6.4) return new int[] {34 + n, 28 + n, 44 + n, 255};
+        if (d > 5.2) return new int[] {120 + n, 30 + n, 34, 255};// red glow ring
+        boolean pages = px >= 4 && px <= 11 && py >= 5 && py <= 10;
+        if (pages) {
+            boolean spine = px == 7 || px == 8;
+            if (spine) return new int[] {148 + n, 40 + n, 38, 255};
+            return (px + py) % 3 == 0 ? new int[] {236 + n, 228 + n, 210, 255}
+                                      : new int[] {210 + n, 198 + n, 178, 255};
+        }
+        return new int[] {52 + n, 42 + n, 62 + n, 255};
+    }
+
+    /** Minecart sprite: rounded dark-gray tub with two wheel pairs under it
+     *  (transparent background, py = 0 the ground line). */
+    private static int[] minecartPx(int px, int py, int t) {
+        int n = rnd(px, py, t, 11) - 5;
+        boolean wheel = (px >= 3 && px <= 5 || px >= 10 && px <= 12) && py <= 3;
+        if (wheel) {
+            boolean hub = (px == 4 || px == 11) && py == 1;
+            return hub ? new int[] {120 + n, 120 + n, 124 + n, 255}
+                       : new int[] {44 + n, 44 + n, 48 + n, 255};
+        }
+        boolean body = py >= 4 && py <= 12 && px >= 2 && px <= 13;
+        if (body) {
+            if (py >= 11) return new int[] {58 + n, 58 + n, 64 + n, 255};   // floor
+            if (py >= 10) return new int[] {96 + n, 96 + n, 102 + n, 255};  // rim
+            boolean panel = (px + py) % 5 == 0;
+            return panel ? new int[] {74 + n, 74 + n, 80 + n, 255}
+                         : new int[] {88 + n, 88 + n, 94 + n, 255};
+        }
+        if (py == 13 && px >= 1 && px <= 14) return new int[] {52, 52, 58, 255};// top edge
+        return new int[] {0, 0, 0, 0};
+    }
+
+    /** Glass bottle sprite; {@code liquid} null paints the empty bottle,
+     *  otherwise the colored dose fills the belly (vanilla potion look). */
+    private static int[] bottlePx(int px, int py, int t, int[] liquid) {
+        int n = rnd(px, py, t, 9) - 4;
+        boolean lip = py >= 14 && px >= 5 && px <= 10;
+        boolean neck = py >= 9 && py < 14 && px >= 6 && px <= 9;
+        boolean belly = py >= 2 && py < 9 && px >= 3 && px <= 12;
+        boolean outline = lip || neck || belly;
+        if (!outline) return new int[] {0, 0, 0, 0};
+        boolean edge = px == 5 || px == 10 || py == 14
+                || (neck && (px == 6 || px == 9))
+                || (belly && (px == 3 || px == 12 || py == 2));
+        int fill = liquid != null && py >= 2 && py <= 5 ? 1 : 0;
+        if (fill == 1 && !edge) {
+            int sparkle = rnd(px, py, t + 3, 100) < 12 ? 30 : 0;
+            return new int[] {clamp255(liquid[0] + n + sparkle),
+                    clamp255(liquid[1] + n + sparkle),
+                    clamp255(liquid[2] + n + sparkle), 255};
+        }
+        if (edge) return new int[] {198 + n, 216 + n, 224 + n, 255};  // glass rim
+        return new int[] {226 + n, 240 + n, 246 + n, 160};            // glass wall
+    }
+
+    /** Sugar pile: a mound of white grains with sparkle grain (transparent
+     *  background). */
+    private static int[] sugarPx(int px, int py, int t) {
+        double half = 2.2 + py * 0.62;
+        if (py > 11 || Math.abs(px - 7.5) > half) return new int[] {0, 0, 0, 0};
+        int n = rnd(px, py, t, 13) - 6;
+        boolean glint = rnd(px, py, t + 5, 100) < 14;
+        return glint ? new int[] {255, 255, 255, 255}
+                     : new int[] {238 + n, 238 + n, 242 + n, 255};
+    }
+
+    /** Vanilla bucket silhouette holding water or lava; the liquid surface
+     *  sits just under the rim (transparent background). */
+    private static int[] bucketPx(int px, int py, int t, boolean lava) {
+        int n = rnd(px, py, t, 11) - 5;
+        boolean handle = py >= 11 && ((px >= 4 && px <= 5) || (px >= 10 && px <= 11)
+                || (py == 14 && px >= 5 && px <= 10));
+        if (handle) return new int[] {146 + n, 146 + n, 152 + n, 255};
+        boolean body = py >= 1 && py <= 10 && px >= 3 && px <= 12;
+        if (!body) return new int[] {0, 0, 0, 0};
+        boolean rim = py >= 9;
+        boolean wall = px == 3 || px == 12 || py == 1;
+        if (rim) return new int[] {176 + n, 176 + n, 182 + n, 255};
+        if (py >= 5 && !wall) {                                  // liquid load
+            if (lava) {
+                int hot = rnd(px, py, t, 100) < 30 ? 36 : 0;
+                return new int[] {236 + n, 118 + hot, 20, 255};
+            }
+            return new int[] {50 + n, 96 + n, 214 + n, 255};
+        }
+        if (wall) return new int[] {146 + n, 146 + n, 152 + n, 255};
+        return new int[] {104 + n, 104 + n, 110 + n, 255};       // inside shadow
     }
 
     private static int[] furnaceLitPx(int px, int py, int t) {
@@ -3292,6 +3602,10 @@ public final class TextureAtlas {
 
     /** Most recently constructed atlas (for realSelfCheck pixel probes). */
     private static TextureAtlas activeAtlas;
+
+    /** The live atlas instance (null until one is constructed; headless QA
+     *  stays null and callers fall back to the procedural painter). */
+    public static TextureAtlas active() { return activeAtlas; }
     /** game block id -> block-atlas tile holding its real item icon. */
     private static final Map<Integer, Integer> REAL_BLOCK_ICONS = new HashMap<>();
     private static int realTilesPasted;
@@ -3625,7 +3939,7 @@ public final class TextureAtlas {
         return c != null && c[0] > c[2] + 20 && c[0] >= c[1];
     }
 
-    private static void upright(StringBuilder sb, TextureAtlas a, byte id, String label) {
+    private static void upright(StringBuilder sb, TextureAtlas a, int id, String label) {
         if (id < 0 || id >= Block.ALL.length || Block.ALL[id] == null) {
             sb.append("  ").append(label).append(": MISSING BLOCK\n");
             return;

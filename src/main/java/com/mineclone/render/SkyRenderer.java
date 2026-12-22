@@ -22,6 +22,12 @@ import java.nio.FloatBuffer;
  * hard-edged procedural sun/moon disks were replaced by the textures.
  * All sky geometry is drawn with depth test off BEFORE the terrain pass, so
  * terrain correctly covers the sun/moon.
+ *
+ * Shaders-lite (Fancy graphics only): after the celestial sprites a soft
+ * ADDITIVE sun-glare billboard is drawn around the sun position. Its
+ * strength scales with dot(viewDir, sunDir) (it swells as you look toward
+ * the sun) and with the day brightness (the night uniform dims it, which
+ * also automatically fades it under storm-darkened skies).
  */
 public final class SkyRenderer {
     private static final float CELESTIAL_DIST = 420f;   // inside Z_FAR (500)
@@ -120,8 +126,48 @@ public final class SkyRenderer {
         }
         """;
 
+    // shaders-lite sun glare: an untextured additive billboard. The vertex
+    // shader passes how much the view ray aligns with the sun direction;
+    // the fragment shader shapes a soft radial falloff around the center.
+    private static final String GLARE_VS = """
+        #version 330 core
+        layout (location = 0) in vec2 aCorner;
+        uniform mat4 uPV;
+        uniform vec3 uCenter;
+        uniform vec3 uRight;
+        uniform vec3 uUp;
+        uniform float uSize;
+        uniform vec3 uCam;
+        uniform vec3 uSunDir;
+        out vec2 vCorner;
+        out float vFacing;
+        void main() {
+            vCorner = aCorner;
+            vec3 w = uCenter + (uRight * aCorner.x + uUp * aCorner.y) * uSize;
+            vec3 vd = normalize(w - uCam);
+            vFacing = clamp(dot(vd, uSunDir), 0.0, 1.0);
+            gl_Position = uPV * vec4(w, 1.0);
+        }
+        """;
+
+    private static final String GLARE_FS = """
+        #version 330 core
+        in vec2 vCorner;
+        in float vFacing;
+        uniform float uStrength;
+        out vec4 frag;
+        void main() {
+            float d = length(vCorner);
+            float fall = smoothstep(1.0, 0.0, d);
+            fall *= fall;                              // soft halo falloff
+            float a = fall * uStrength * vFacing * vFacing;
+            frag = vec4(vec3(1.0, 0.93, 0.72), a);     // warm sunlight tint
+        }
+        """;
+
     private final Shader shader;
     private final Shader spriteShader;
+    private final Shader glareShader;
     private final int emptyVao;
     private final int spriteVao;
     private final int spriteVbo;
@@ -131,6 +177,7 @@ public final class SkyRenderer {
     public SkyRenderer() {
         shader = new Shader(VS, FS);
         spriteShader = new Shader(SPRITE_VS, SPRITE_FS);
+        glareShader = new Shader(GLARE_VS, GLARE_FS);
         emptyVao = GL30.glGenVertexArrays();
         spriteVao = GL30.glGenVertexArrays();
         spriteVbo = GL15.glGenBuffers();
@@ -187,6 +234,46 @@ public final class SkyRenderer {
         GL30.glBindVertexArray(0);
     }
 
+    /**
+     * Draws the shaders-lite sun glare: an additive soft halo billboard
+     * around the sun position (drawn like the celestial sprites but with a
+     * procedural falloff instead of a texture). Reuses the sprite quad VAO.
+     * Strength already carries the day-brightness scaling; the vertex
+     * shader further scales it by dot(viewDir, sunDir) per corner.
+     */
+    private void drawGlare(Matrix4f pv, float camX, float camY, float camZ,
+                           float dx, float dy, float dz, float strength) {
+        float len = (float) Math.sqrt(dx * dx + dy * dy + dz * dz);
+        if (len < 1e-5f || strength <= 0.01f) return;
+        dx /= len; dy /= len; dz /= len;
+        // orthonormal billboard basis, exactly like drawCelestial
+        float rx, ry, rz;
+        if (Math.abs(dy) > 0.99f) { rx = 1; ry = 0; rz = 0; }
+        else { rx = -dz; ry = 0; rz = dx; }               // d x (0,1,0)
+        float rl = (float) Math.sqrt(rx * rx + rz * rz);
+        rx /= rl; rz /= rl;
+        float ux = ry * dz - rz * dy;                      // right x d
+        float uy = rz * dx - rx * dz;
+        float uz = rx * dy - ry * dx;
+        float cx = camX + dx * CELESTIAL_DIST;
+        float cy = camY + dy * CELESTIAL_DIST;
+        float cz = camZ + dz * CELESTIAL_DIST;
+        glareShader.use();
+        glareShader.setMat4("uPV", pv);
+        glareShader.set("uCenter", cx, cy, cz);
+        glareShader.set("uRight", rx, ry, rz);
+        glareShader.set("uUp", ux, uy, uz);
+        glareShader.set("uSize", CELESTIAL_SIZE * 3f);
+        glareShader.set("uCam", camX, camY, camZ);
+        glareShader.set("uSunDir", dx, dy, dz);
+        glareShader.set("uStrength", strength);
+        GL30.glBindVertexArray(spriteVao);
+        GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE);   // additive
+        GL11.glDrawArrays(GL11.GL_TRIANGLES, 0, 6);
+        GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
+        GL30.glBindVertexArray(0);
+    }
+
     public void render(Matrix4f invPV, float camX, float camY, float camZ,
                        float sunX, float sunY, float sunZ,
                        float zenithR, float zenithG, float zenithB,
@@ -222,6 +309,17 @@ public final class SkyRenderer {
                     "/textures/environment/moon_" + moonPhase() + ".png");
             drawCelestial(pv, camX, camY, camZ, -sunX, -sunY, -sunZ,
                     moon, 0.4f + 0.6f * night);
+            // ---- shaders-lite sun glare (Fancy graphics only): soft
+            // additive halo around the sun. Strength scales with the day
+            // brightness (night = 1 - day) so it dies at dusk and under
+            // storm-darkened skies (Weather dims the light Game passes in);
+            // the lightning flash is a UI overlay drawn AFTER the world, so
+            // the two can never fight over the same pixels.
+            if (com.mineclone.Options.get().fancyGraphics()) {
+                float day = 1f - night;
+                float glare = 0.30f * day * day * Math.max(0f, sunUp);
+                drawGlare(pv, camX, camY, camZ, sunX, sunY, sunZ, glare);
+            }
         }
         GL11.glDisable(GL11.GL_BLEND);
         GL11.glDepthMask(true);
@@ -234,5 +332,6 @@ public final class SkyRenderer {
         GL15.glDeleteBuffers(spriteVbo);
         shader.dispose();
         spriteShader.dispose();
+        glareShader.dispose();
     }
 }

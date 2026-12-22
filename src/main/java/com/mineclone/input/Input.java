@@ -23,6 +23,11 @@ public final class Input {
 
     private double deltaAccX, deltaAccY;
     private double lastCursorX = -1, lastCursorY = -1;
+    /** After a re-base the first look delta is swallowed: mode transitions
+     *  (UI open/close, pause, chat, computer...) leave the OS cursor
+     *  wherever the player last used it, and applying that stale offset on
+     *  the first captured frame would snap the camera in one huge jump. */
+    private boolean skipNextLook = true;
     private final DoubleBuffer cursorX = MemoryUtil.memAllocDouble(1);
     private final DoubleBuffer cursorY = MemoryUtil.memAllocDouble(1);
     private double centerX, centerY;
@@ -79,7 +84,27 @@ public final class Input {
         }
     }
 
-    /** Mouse movement since the last call, then recentres the cursor. */
+    /**
+     * Re-baselines look input after a game-mode transition: resets the
+     * accumulator and swallows the next look delta, so the free-cursor
+     * position a player leaves a UI in can never be applied to the camera
+     * as one stale snapshot. Does not move the OS cursor (menu screens
+     * keep the pointer where the user left it).
+     */
+    public void rebaseLook() {
+        deltaAccX = 0;
+        deltaAccY = 0;
+        skipNextLook = true;
+    }
+
+    /** rebaseLook() + recentre the OS cursor on re-capturing mouse look. */
+    public void rebaseLookAndRecentre(long window) {
+        rebaseLook();
+        GLFW.glfwSetCursorPos(window, centerX, centerY);
+    }
+
+    /** Mouse movement since the last call, then recentres the cursor.
+     *  The first call after rebaseLook() reports {0, 0}. */
     public double[] consumeLookDelta(long window) {
         cursorX.position(0);
         cursorY.position(0);
@@ -87,6 +112,10 @@ public final class Input {
         double dx = cursorX.get(0) - centerX;
         double dy = cursorY.get(0) - centerY;
         GLFW.glfwSetCursorPos(window, centerX, centerY);
+        if (skipNextLook) {
+            skipNextLook = false;
+            return new double[] {0, 0};
+        }
         return new double[] {dx, dy};
     }
 

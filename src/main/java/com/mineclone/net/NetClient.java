@@ -24,8 +24,8 @@ public final class NetClient {
     /** The game implements this to apply server state. */
     public interface ClientHook {
         void onWelcome(long seed, double dayTime, double sx, double sy, double sz, long myId);
-        void onChunk(int cx, int cz, byte[] blocks);
-        void onBlockSet(int x, int y, int z, byte id);
+        void onChunk(int cx, int cz, short[] blocks);
+        void onBlockSet(int x, int y, int z, int id);
         void onChat(String name, String msg);
         void onTime(double dayTime);
         void onPlayers(List<PlayerState> players);
@@ -33,6 +33,10 @@ public final class NetClient {
         void onPlayerHp(long id, int hp);
         void onBye(String reason);
         void onDisconnected(String reason);
+        /** A7: server pushed the real contents of a chest/furnace. */
+        default void onContainer(int x, int y, int z, int kind,
+                                 com.mineclone.inventory.ItemStack[] slots,
+                                 float burn, float burnMax, float cook) {}
     }
 
     public record PlayerState(long id, String name, double x, double y, double z,
@@ -45,6 +49,11 @@ public final class NetClient {
     private final ClientHook hook;
     private final String name;
     private final ConcurrentLinkedQueue<Object> inbound = new ConcurrentLinkedQueue<>();
+    /** C1: outbound frames are drained by a writer thread so a slow host
+     *  can never block the client's game loop inside send(). */
+    private final java.util.concurrent.LinkedBlockingQueue<byte[]> outbox =
+            new java.util.concurrent.LinkedBlockingQueue<>();
+    private final Thread writer;
     private volatile boolean alive = true;
     public final long connectedAt = System.currentTimeMillis();
 
@@ -74,9 +83,28 @@ public final class NetClient {
         w.writeUTF(name);
         Packet.writeFrame(out, bos.toByteArray());
 
+        writer = new Thread(this::writeLoop, "mc-net-client-writer");
+        writer.setDaemon(true);
+        writer.start();
+
         Thread reader = new Thread(this::readLoop, "mc-net-client");
         reader.setDaemon(true);
         reader.start();
+    }
+
+    /** C1: drains the outbox on its own thread. */
+    private void writeLoop() {
+        try {
+            while (alive || !outbox.isEmpty()) {
+                byte[] p = outbox.poll(200, java.util.concurrent.TimeUnit.MILLISECONDS);
+                if (p == null) continue;
+                Packet.writeFrame(out, p);
+            }
+        } catch (IOException | InterruptedException e) {
+            // socket died or client closed
+        } finally {
+            alive = false;
+        }
     }
 
     public boolean isAlive() { return alive; }
@@ -116,7 +144,7 @@ public final class NetClient {
                         int cx = r.readInt(), cz = r.readInt();
                         // match the CURRENT world height (the old hardcoded
                         // 16*96*16 broke streaming when WORLD_HEIGHT grew)
-                        byte[] blocks = Packet.decodeChunk(r,
+                        short[] blocks = Packet.decodeChunk(r,
                                 com.mineclone.world.Chunk.SIZE
                                 * com.mineclone.world.Chunk.HEIGHT
                                 * com.mineclone.world.Chunk.SIZE);
@@ -124,7 +152,7 @@ public final class NetClient {
                     }
                     case Packet.S_BLOCK -> {
                         int x = r.readInt(), y = r.readInt(), z = r.readInt();
-                        byte id = r.readByte();
+                        int id = r.readUnsignedShort();   // W1: widened id
                         hook.onBlockSet(x, y, z, id);
                     }
                     case Packet.S_CHAT -> {
@@ -168,6 +196,32 @@ public final class NetClient {
                         hook.onBye(r.readUTF());
                         alive = false;
                     }
+                    case Packet.S_CONTAINER -> {
+                        int x = r.readInt(), y = r.readInt(), z = r.readInt();
+                        int kind = r.readUnsignedByte();
+                        int n = r.readInt();
+                        com.mineclone.inventory.ItemStack[] slots =
+                                kind == 2
+                                        ? new com.mineclone.inventory.ItemStack[3]
+                                        : new com.mineclone.inventory.ItemStack[27];
+                        java.util.Arrays.fill(slots, com.mineclone.inventory.ItemStack.EMPTY);
+                        for (int i = 0; i < n; i++) {
+                            int slot = r.readInt();
+                            int sid = r.readUnsignedShort();   // W1: widened id
+                            int cnt = r.readInt();
+                            int dmg = r.readInt();
+                            if (slot >= 0 && slot < slots.length && sid != 0 && cnt > 0) {
+                                slots[slot] = new com.mineclone.inventory.ItemStack(sid, cnt, dmg);
+                            }
+                        }
+                        float burn = 0, burnMax = 0, cook = 0;
+                        if (kind == 2) {
+                            burn = r.readFloat();
+                            burnMax = r.readFloat();
+                            cook = r.readFloat();
+                        }
+                        hook.onContainer(x, y, z, kind, slots, burn, burnMax, cook);
+                    }
                     default -> { /* forward-compat: ignore */ }
                 }
             } catch (IOException e) {
@@ -179,13 +233,10 @@ public final class NetClient {
 
     // ---- Sends ---------------------------------------------------------------
 
+    /** Enqueues a frame for the writer thread (C1: never blocks the caller). */
     private void send(byte[] payload) {
         if (!alive) return;
-        try {
-            Packet.writeFrame(out, payload);
-        } catch (IOException e) {
-            alive = false;
-        }
+        outbox.offer(payload);
     }
 
     public void sendPos(double x, double y, double z, float yaw, float pitch) {
@@ -199,13 +250,13 @@ public final class NetClient {
         } catch (IOException ignored) {}
     }
 
-    public void sendBlock(int x, int y, int z, byte id) {
+    public void sendBlock(int x, int y, int z, int id) {
         try {
             ByteArrayOutputStream bos = new ByteArrayOutputStream(24);
             DataOutputStream w = Packet.writer(bos);
             w.writeByte(Packet.C_BLOCK);
             w.writeInt(x); w.writeInt(y); w.writeInt(z);
-            w.writeByte(id);
+            w.writeShort(id);                 // W1: widened id
             send(bos.toByteArray());
         } catch (IOException ignored) {}
     }
@@ -220,12 +271,55 @@ public final class NetClient {
         } catch (IOException ignored) {}
     }
 
-    public void sendMobHit(long mobId) {
+    public void sendMobHit(long mobId, int damage) {
         try {
-            ByteArrayOutputStream bos = new ByteArrayOutputStream(16);
+            ByteArrayOutputStream bos = new ByteArrayOutputStream(20);
             DataOutputStream w = Packet.writer(bos);
             w.writeByte(Packet.C_MOB_HIT);
             w.writeLong(mobId);
+            w.writeInt(damage);
+            send(bos.toByteArray());
+        } catch (IOException ignored) {}
+    }
+
+    /** A8: asks the server to (re)send one chunk after unloading it. */
+    public void sendChunkReq(int cx, int cz) {
+        try {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream(13);
+            DataOutputStream w = Packet.writer(bos);
+            w.writeByte(Packet.C_CHUNK_REQ);
+            w.writeInt(cx);
+            w.writeInt(cz);
+            send(bos.toByteArray());
+        } catch (IOException ignored) {}
+    }
+
+    /** A7: asks the server for the current contents of a container. */
+    public void sendContainerReq(int x, int y, int z, int kind) {
+        try {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream(17);
+            DataOutputStream w = Packet.writer(bos);
+            w.writeByte(Packet.C_CONTAINER_REQ);
+            w.writeInt(x); w.writeInt(y); w.writeInt(z);
+            w.writeByte(kind);
+            send(bos.toByteArray());
+        } catch (IOException ignored) {}
+    }
+
+    /** A7: pushes one local slot edit to the authoritative host. */
+    public void sendContainerSet(int x, int y, int z, int kind, int slot,
+                                 com.mineclone.inventory.ItemStack s) {
+        try {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream(24);
+            DataOutputStream w = Packet.writer(bos);
+            w.writeByte(Packet.C_CONTAINER_SET);
+            w.writeInt(x); w.writeInt(y); w.writeInt(z);
+            w.writeByte(kind);
+            w.writeInt(slot);
+            boolean empty = s == null || s.isEmpty();
+            w.writeShort(empty ? 0 : s.id);   // W1: widened id
+            w.writeInt(empty ? 0 : s.count);
+            w.writeInt(empty ? 0 : s.dmg);
             send(bos.toByteArray());
         } catch (IOException ignored) {}
     }
@@ -242,5 +336,6 @@ public final class NetClient {
     public void close() {
         alive = false;
         try { socket.close(); } catch (IOException ignored) {}
+        writer.interrupt();
     }
 }

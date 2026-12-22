@@ -13,7 +13,7 @@ package com.mineclone.world;
  *
  * Each chunk stores two byte arrays (sky + block channel). On a block edit
  * the affected chunk and its 4 neighbours are recomputed, which keeps the
- * result exact while staying cheap (a 16x96x16 relight takes ~1 ms).
+ * result exact while staying cheap (a 16x356x16 relight takes ~1 ms).
  */
 public final class LightEngine {
     private LightEngine() {}
@@ -58,7 +58,7 @@ public final class LightEngine {
 
     private static void computeChannel(World world, Chunk c, boolean sky) {
         final byte[] light = sky ? c.skyLight : c.blockLight;
-        final byte[] blocks = c.blocks;
+        final short[] blocks = c.blocks;   // W1: widened cells
         LightQueue q = new LightQueue();
 
         // Content bound: everything above the chunk's highest non-air block
@@ -91,7 +91,7 @@ public final class LightEngine {
             // Light sources inside the chunk (all of them sit at or below
             // the content top because set() raises maxSolidY for placement).
             for (int i = 0; i < aboveVol; i++) {
-                int em = Block.by(blocks[i]).lightEmission;
+                int em = Block.by(blocks[i] & 0xFFFF).lightEmission;
                 if (em > 0) {
                     light[i] = (byte) em;
                     q.push(i);
@@ -143,7 +143,7 @@ public final class LightEngine {
         int v = nl[nb.index(nx, ny, nz)] & 0xFF;
         if (v <= 1) return;
         int idx = index(lx, y, lz);
-        int atten = Math.max(1, opacity(c.blocks[idx]));
+        int atten = Math.max(1, opacity(c.blocks[idx] & 0xFFFF));
         int nv = v - atten;
         if (nv > (light[idx] & 0xFF)) {
             light[idx] = (byte) nv;
@@ -151,8 +151,8 @@ public final class LightEngine {
         }
     }
 
-    private static void spread(byte[] light, byte[] blocks, LightQueue q, int to, int from) {
-        int atten = Math.max(1, opacity(blocks[to]));
+    private static void spread(byte[] light, short[] blocks, LightQueue q, int to, int from) {
+        int atten = Math.max(1, opacity(blocks[to] & 0xFFFF));
         int nv = from - atten;
         if (nv > (light[to] & 0xFF)) {
             light[to] = (byte) nv;
@@ -164,7 +164,7 @@ public final class LightEngine {
         return lx + lz * SIZE + y * AREA;
     }
 
-    public static int opacity(byte blockId) {
+    public static int opacity(int blockId) {
         return Block.by(blockId).lightOpacity;
     }
 

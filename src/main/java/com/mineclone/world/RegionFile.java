@@ -152,11 +152,9 @@ public final class RegionFile {
         }
         for (int i = 0; i < SLOTS; i++) {
             if (offsets[i] < 0 || lengths[i] <= 0) continue;
-            try {
-                in.reset();
-            } catch (IOException ignored) {
-                // streams without mark support: fine, we re-seek manually
-            }
+            // G6: the old code called in.reset() here - a ByteArrayInputStream
+            // created without mark() always throws and the call was pointless:
+            // each record is read through a fresh sub-stream below.
             // seek to the record (offsets are relative to the body start,
             // which begins right after the index)
             int bodyStart = 8 + SLOTS * 8;

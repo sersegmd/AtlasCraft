@@ -151,7 +151,7 @@ final class Loot {
         for (Map.Entry<String, Object> e : Data.asMap(Data.lootBlocks().get("blocks")).entrySet()) {
             int blockId;
             try {
-                blockId = Integer.parseInt(e.getKey()) & 0xFF;
+                blockId = Integer.parseInt(e.getKey());   // W1: ids may exceed 255
             } catch (NumberFormatException ex) {
                 continue;
             }
@@ -264,23 +264,22 @@ final class Loot {
      * then the rule entries with their fortune effects. Blocks without a
      * rule drop themselves.
      */
-    static List<ItemStack> blockDrops(byte blockId, int fortune, boolean silk,
+    static List<ItemStack> blockDrops(int blockId, int fortune, boolean silk,
                                       boolean shears, Random rng) {
         ensure();
-        int u = blockId & 0xFF;
         List<ItemStack> out = new ArrayList<>();
-        if (u == Block.AIR) return out;
-        BlockRule rule = BLOCK_RULES.get(u);
+        if (blockId == Block.AIR) return out;
+        BlockRule rule = BLOCK_RULES.get(blockId);
         if (rule == null) {                              // unlisted: drops itself
             out.add(new ItemStack(blockId, 1));
             return out;
         }
         if (silk && rule.silkId != null && rule.silkId > 0) {
-            out.add(new ItemStack(rule.silkId.byteValue(), 1));
+            out.add(new ItemStack(rule.silkId, 1));
             return out;
         }
         if (shears && rule.shearsId != null && rule.shearsId > 0) {
-            out.add(new ItemStack(rule.shearsId.byteValue(), 1));
+            out.add(new ItemStack(rule.shearsId, 1));
             return out;
         }
         boolean any = false;
@@ -314,7 +313,7 @@ final class Loot {
         int n = uniform(e.countMin, e.countMax, rng);
         if (e.oreDrops && fortune > 0) n += rng.nextInt(fortune + 1);
         if (n <= 0 || e.id == 0) return null;
-        return new ItemStack((byte) e.id, n);
+        return new ItemStack(e.id, n);
     }
 
     /** Weighted chest loot for a table key ("mineshaft", "dungeon", ...). */
@@ -334,7 +333,7 @@ final class Loot {
                 }
                 if (id == 0) continue;
                 int n = uniform(e.countMin, e.countMax, rng);
-                if (n > 0) out.add(new ItemStack((byte) id, n));
+                if (n > 0) out.add(new ItemStack(id, n));
             }
         }
         return out;
@@ -360,14 +359,14 @@ final class Loot {
         if (rule == null) return out;
         for (MobEntry e : rule.drops) {
             int n = mobCount(e, looting, rng);
-            if (n > 0 && !e.ids.isEmpty()) out.add(new ItemStack((byte) (int) e.ids.get(0), n));
+            if (n > 0 && !e.ids.isEmpty()) out.add(new ItemStack((int) e.ids.get(0), n));
         }
         double rareChance = rule.rareChance + rule.rareChancePerLooting * Math.max(0, looting);
         if (rareChance > 0 && rng.nextDouble() < rareChance && !rule.rareDrops.isEmpty()) {
             MobEntry e = rule.rareDrops.get(rng.nextInt(rule.rareDrops.size()));
             if (!e.ids.isEmpty()) {
                 int n = Math.max(1, mobCount(e, looting, rng));
-                out.add(new ItemStack((byte) (int) e.ids.get(rng.nextInt(e.ids.size())), n));
+                out.add(new ItemStack((int) e.ids.get(rng.nextInt(e.ids.size())), n));
             }
         }
         return out;
