@@ -1,0 +1,2111 @@
+{
+  "shaped": [
+    {
+      "result": {
+        "id": 160,
+        "count": 4
+      },
+      "pattern": [
+        "#",
+        "#"
+      ],
+      "key": {
+        "#": "#planks"
+      }
+    },
+    {
+      "result": {
+        "id": 21,
+        "count": 1
+      },
+      "pattern": [
+        "##",
+        "##"
+      ],
+      "key": {
+        "#": "#planks"
+      }
+    },
+    {
+      "result": {
+        "id": 78,
+        "count": 1
+      },
+      "pattern": [
+        "###",
+        "# #",
+        "###"
+      ],
+      "key": {
+        "#": "#stone_tool_materials"
+      }
+    },
+    {
+      "result": {
+        "id": 108,
+        "count": 1
+      },
+      "pattern": [
+        "###",
+        "# #",
+        "###"
+      ],
+      "key": {
+        "#": "#planks"
+      }
+    },
+    {
+      "result": {
+        "id": 16,
+        "count": 4
+      },
+      "pattern": [
+        "X",
+        "#"
+      ],
+      "key": {
+        "X": "#coals",
+        "#": 160
+      }
+    },
+    {
+      "result": {
+        "id": 115,
+        "count": 3
+      },
+      "pattern": [
+        "# #",
+        "###",
+        "# #"
+      ],
+      "key": {
+        "#": 160
+      }
+    },
+    {
+      "result": {
+        "id": 30,
+        "count": 1
+      },
+      "pattern": [
+        "###"
+      ],
+      "key": {
+        "#": 204
+      }
+    },
+    {
+      "result": {
+        "id": 116,
+        "count": 3
+      },
+      "pattern": [
+        "##",
+        "##",
+        "##"
+      ],
+      "key": {
+        "#": 8
+      }
+    },
+    {
+      "result": {
+        "id": 124,
+        "count": 1
+      },
+      "pattern": [
+        "WWW",
+        "PPP"
+      ],
+      "key": {
+        "W": "#wool",
+        "P": "#planks"
+      }
+    },
+    {
+      "result": {
+        "id": 20,
+        "count": 4
+      },
+      "pattern": [
+        "##",
+        "##"
+      ],
+      "key": {
+        "#": 3
+      }
+    },
+    {
+      "result": {
+        "id": 49,
+        "count": 1
+      },
+      "pattern": [
+        "##",
+        "##"
+      ],
+      "key": {
+        "#": 5
+      }
+    },
+    {
+      "result": {
+        "id": 11,
+        "count": 1
+      },
+      "pattern": [
+        "##",
+        "##"
+      ],
+      "key": {
+        "#": 196
+      }
+    },
+    {
+      "result": {
+        "id": 126,
+        "count": 6
+      },
+      "pattern": [
+        "###"
+      ],
+      "key": {
+        "#": 3
+      }
+    },
+    {
+      "result": {
+        "id": 127,
+        "count": 6
+      },
+      "pattern": [
+        "###"
+      ],
+      "key": {
+        "#": "#planks"
+      }
+    },
+    {
+      "result": {
+        "id": 176,
+        "count": 1
+      },
+      "pattern": [
+        " #X",
+        "# X",
+        " #X"
+      ],
+      "key": {
+        "#": 160,
+        "X": 199
+      }
+    },
+    {
+      "result": {
+        "id": 177,
+        "count": 4
+      },
+      "pattern": [
+        "X",
+        "#",
+        "Y"
+      ],
+      "key": {
+        "X": 194,
+        "#": 160,
+        "Y": 201
+      }
+    },
+    {
+      "result": {
+        "id": 128,
+        "count": 1
+      },
+      "pattern": [
+        " #",
+        "# "
+      ],
+      "key": {
+        "#": 206
+      }
+    },
+    {
+      "result": {
+        "id": 110,
+        "count": 1
+      },
+      "pattern": [
+        "# #",
+        " # "
+      ],
+      "key": {
+        "#": 206
+      }
+    },
+    {
+      "result": {
+        "id": 105,
+        "count": 1
+      },
+      "pattern": [
+        "XXX",
+        "X#X",
+        "XXX"
+      ],
+      "key": {
+        "X": 189,
+        "#": 29
+      }
+    },
+    {
+      "result": {
+        "id": 62,
+        "count": 1
+      },
+      "pattern": [
+        "###",
+        "###",
+        "###"
+      ],
+      "key": {
+        "#": 188
+      }
+    },
+    {
+      "result": {
+        "id": 188,
+        "count": 9
+      },
+      "pattern": [
+        "#"
+      ],
+      "key": {
+        "#": 62
+      }
+    },
+    {
+      "result": {
+        "id": 56,
+        "count": 1
+      },
+      "pattern": [
+        "###",
+        "###",
+        "###"
+      ],
+      "key": {
+        "#": 206
+      }
+    },
+    {
+      "result": {
+        "id": 206,
+        "count": 9
+      },
+      "pattern": [
+        "#"
+      ],
+      "key": {
+        "#": 56
+      }
+    },
+    {
+      "result": {
+        "id": 57,
+        "count": 1
+      },
+      "pattern": [
+        "###",
+        "###",
+        "###"
+      ],
+      "key": {
+        "#": 189
+      }
+    },
+    {
+      "result": {
+        "id": 189,
+        "count": 9
+      },
+      "pattern": [
+        "#"
+      ],
+      "key": {
+        "#": 57
+      }
+    },
+    {
+      "result": {
+        "id": 58,
+        "count": 1
+      },
+      "pattern": [
+        "###",
+        "###",
+        "###"
+      ],
+      "key": {
+        "#": 190
+      }
+    },
+    {
+      "result": {
+        "id": 190,
+        "count": 9
+      },
+      "pattern": [
+        "#"
+      ],
+      "key": {
+        "#": 58
+      }
+    },
+    {
+      "result": {
+        "id": 59,
+        "count": 1
+      },
+      "pattern": [
+        "###",
+        "###",
+        "###"
+      ],
+      "key": {
+        "#": 191
+      }
+    },
+    {
+      "result": {
+        "id": 191,
+        "count": 9
+      },
+      "pattern": [
+        "#"
+      ],
+      "key": {
+        "#": 59
+      }
+    },
+    {
+      "result": {
+        "id": 60,
+        "count": 1
+      },
+      "pattern": [
+        "###",
+        "###",
+        "###"
+      ],
+      "key": {
+        "#": 192
+      }
+    },
+    {
+      "result": {
+        "id": 192,
+        "count": 9
+      },
+      "pattern": [
+        "#"
+      ],
+      "key": {
+        "#": 60
+      }
+    },
+    {
+      "result": {
+        "id": 61,
+        "count": 1
+      },
+      "pattern": [
+        "###",
+        "###",
+        "###"
+      ],
+      "key": {
+        "#": 193
+      }
+    },
+    {
+      "result": {
+        "id": 193,
+        "count": 9
+      },
+      "pattern": [
+        "#"
+      ],
+      "key": {
+        "#": 61
+      }
+    },
+    {
+      "result": {
+        "id": 161,
+        "count": 1
+      },
+      "pattern": [
+        "XXX",
+        " # ",
+        " # "
+      ],
+      "key": {
+        "X": "#wooden_tool_materials",
+        "#": 160
+      }
+    },
+    {
+      "result": {
+        "id": 162,
+        "count": 1
+      },
+      "pattern": [
+        "XX",
+        "X#",
+        " #"
+      ],
+      "key": {
+        "X": "#wooden_tool_materials",
+        "#": 160
+      }
+    },
+    {
+      "result": {
+        "id": 163,
+        "count": 1
+      },
+      "pattern": [
+        "X",
+        "#",
+        "#"
+      ],
+      "key": {
+        "X": "#wooden_tool_materials",
+        "#": 160
+      }
+    },
+    {
+      "result": {
+        "id": 164,
+        "count": 1
+      },
+      "pattern": [
+        "XX",
+        " #",
+        " #"
+      ],
+      "key": {
+        "X": "#wooden_tool_materials",
+        "#": 160
+      }
+    },
+    {
+      "result": {
+        "id": 165,
+        "count": 1
+      },
+      "pattern": [
+        "X",
+        "X",
+        "#"
+      ],
+      "key": {
+        "X": "#wooden_tool_materials",
+        "#": 160
+      }
+    },
+    {
+      "result": {
+        "id": 166,
+        "count": 1
+      },
+      "pattern": [
+        "XXX",
+        " # ",
+        " # "
+      ],
+      "key": {
+        "X": "#stone_tool_materials",
+        "#": 160
+      }
+    },
+    {
+      "result": {
+        "id": 167,
+        "count": 1
+      },
+      "pattern": [
+        "XX",
+        "X#",
+        " #"
+      ],
+      "key": {
+        "X": "#stone_tool_materials",
+        "#": 160
+      }
+    },
+    {
+      "result": {
+        "id": 168,
+        "count": 1
+      },
+      "pattern": [
+        "X",
+        "#",
+        "#"
+      ],
+      "key": {
+        "X": "#stone_tool_materials",
+        "#": 160
+      }
+    },
+    {
+      "result": {
+        "id": 169,
+        "count": 1
+      },
+      "pattern": [
+        "XX",
+        " #",
+        " #"
+      ],
+      "key": {
+        "X": "#stone_tool_materials",
+        "#": 160
+      }
+    },
+    {
+      "result": {
+        "id": 170,
+        "count": 1
+      },
+      "pattern": [
+        "X",
+        "X",
+        "#"
+      ],
+      "key": {
+        "X": "#stone_tool_materials",
+        "#": 160
+      }
+    },
+    {
+      "result": {
+        "id": 171,
+        "count": 1
+      },
+      "pattern": [
+        "XXX",
+        " # ",
+        " # "
+      ],
+      "key": {
+        "X": "#iron_tool_materials",
+        "#": 160
+      }
+    },
+    {
+      "result": {
+        "id": 172,
+        "count": 1
+      },
+      "pattern": [
+        "XX",
+        "X#",
+        " #"
+      ],
+      "key": {
+        "X": "#iron_tool_materials",
+        "#": 160
+      }
+    },
+    {
+      "result": {
+        "id": 173,
+        "count": 1
+      },
+      "pattern": [
+        "X",
+        "#",
+        "#"
+      ],
+      "key": {
+        "X": "#iron_tool_materials",
+        "#": 160
+      }
+    },
+    {
+      "result": {
+        "id": 174,
+        "count": 1
+      },
+      "pattern": [
+        "XX",
+        " #",
+        " #"
+      ],
+      "key": {
+        "X": "#iron_tool_materials",
+        "#": 160
+      }
+    },
+    {
+      "result": {
+        "id": 175,
+        "count": 1
+      },
+      "pattern": [
+        "X",
+        "X",
+        "#"
+      ],
+      "key": {
+        "X": "#iron_tool_materials",
+        "#": 160
+      }
+    },
+    {
+      "result": {
+        "id": 178,
+        "count": 1
+      },
+      "pattern": [
+        "XXX",
+        " # ",
+        " # "
+      ],
+      "key": {
+        "X": "#gold_tool_materials",
+        "#": 160
+      }
+    },
+    {
+      "result": {
+        "id": 179,
+        "count": 1
+      },
+      "pattern": [
+        "XX",
+        "X#",
+        " #"
+      ],
+      "key": {
+        "X": "#gold_tool_materials",
+        "#": 160
+      }
+    },
+    {
+      "result": {
+        "id": 180,
+        "count": 1
+      },
+      "pattern": [
+        "X",
+        "#",
+        "#"
+      ],
+      "key": {
+        "X": "#gold_tool_materials",
+        "#": 160
+      }
+    },
+    {
+      "result": {
+        "id": 181,
+        "count": 1
+      },
+      "pattern": [
+        "XX",
+        " #",
+        " #"
+      ],
+      "key": {
+        "X": "#gold_tool_materials",
+        "#": 160
+      }
+    },
+    {
+      "result": {
+        "id": 182,
+        "count": 1
+      },
+      "pattern": [
+        "X",
+        "X",
+        "#"
+      ],
+      "key": {
+        "X": "#gold_tool_materials",
+        "#": 160
+      }
+    },
+    {
+      "result": {
+        "id": 183,
+        "count": 1
+      },
+      "pattern": [
+        "XXX",
+        " # ",
+        " # "
+      ],
+      "key": {
+        "X": "#diamond_tool_materials",
+        "#": 160
+      }
+    },
+    {
+      "result": {
+        "id": 184,
+        "count": 1
+      },
+      "pattern": [
+        "XX",
+        "X#",
+        " #"
+      ],
+      "key": {
+        "X": "#diamond_tool_materials",
+        "#": 160
+      }
+    },
+    {
+      "result": {
+        "id": 185,
+        "count": 1
+      },
+      "pattern": [
+        "X",
+        "#",
+        "#"
+      ],
+      "key": {
+        "X": "#diamond_tool_materials",
+        "#": 160
+      }
+    },
+    {
+      "result": {
+        "id": 186,
+        "count": 1
+      },
+      "pattern": [
+        "XX",
+        " #",
+        " #"
+      ],
+      "key": {
+        "X": "#diamond_tool_materials",
+        "#": 160
+      }
+    },
+    {
+      "result": {
+        "id": 187,
+        "count": 1
+      },
+      "pattern": [
+        "X",
+        "X",
+        "#"
+      ],
+      "key": {
+        "X": "#diamond_tool_materials",
+        "#": 160
+      }
+    },
+    {
+      "result": {
+        "id": 207,
+        "count": 1
+      },
+      "pattern": [
+        "XXX",
+        "X X"
+      ],
+      "key": {
+        "X": 202
+      }
+    },
+    {
+      "result": {
+        "id": 208,
+        "count": 1
+      },
+      "pattern": [
+        "X X",
+        "XXX",
+        "XXX"
+      ],
+      "key": {
+        "X": 202
+      }
+    },
+    {
+      "result": {
+        "id": 209,
+        "count": 1
+      },
+      "pattern": [
+        "XXX",
+        "X X",
+        "X X"
+      ],
+      "key": {
+        "X": 202
+      }
+    },
+    {
+      "result": {
+        "id": 210,
+        "count": 1
+      },
+      "pattern": [
+        "X X",
+        "X X"
+      ],
+      "key": {
+        "X": 202
+      }
+    },
+    {
+      "result": {
+        "id": 211,
+        "count": 1
+      },
+      "pattern": [
+        "XXX",
+        "X X"
+      ],
+      "key": {
+        "X": 206
+      }
+    },
+    {
+      "result": {
+        "id": 212,
+        "count": 1
+      },
+      "pattern": [
+        "X X",
+        "XXX",
+        "XXX"
+      ],
+      "key": {
+        "X": 206
+      }
+    },
+    {
+      "result": {
+        "id": 213,
+        "count": 1
+      },
+      "pattern": [
+        "XXX",
+        "X X",
+        "X X"
+      ],
+      "key": {
+        "X": 206
+      }
+    },
+    {
+      "result": {
+        "id": 214,
+        "count": 1
+      },
+      "pattern": [
+        "X X",
+        "X X"
+      ],
+      "key": {
+        "X": 206
+      }
+    },
+    {
+      "result": {
+        "id": 215,
+        "count": 1
+      },
+      "pattern": [
+        "XXX",
+        "X X"
+      ],
+      "key": {
+        "X": 189
+      }
+    },
+    {
+      "result": {
+        "id": 216,
+        "count": 1
+      },
+      "pattern": [
+        "X X",
+        "XXX",
+        "XXX"
+      ],
+      "key": {
+        "X": 189
+      }
+    },
+    {
+      "result": {
+        "id": 217,
+        "count": 1
+      },
+      "pattern": [
+        "XXX",
+        "X X",
+        "X X"
+      ],
+      "key": {
+        "X": 189
+      }
+    },
+    {
+      "result": {
+        "id": 218,
+        "count": 1
+      },
+      "pattern": [
+        "X X",
+        "X X"
+      ],
+      "key": {
+        "X": 189
+      }
+    },
+    {
+      "result": {
+        "id": 219,
+        "count": 1
+      },
+      "pattern": [
+        "XXX",
+        "X X"
+      ],
+      "key": {
+        "X": 190
+      }
+    },
+    {
+      "result": {
+        "id": 220,
+        "count": 1
+      },
+      "pattern": [
+        "X X",
+        "XXX",
+        "XXX"
+      ],
+      "key": {
+        "X": 190
+      }
+    },
+    {
+      "result": {
+        "id": 221,
+        "count": 1
+      },
+      "pattern": [
+        "XXX",
+        "X X",
+        "X X"
+      ],
+      "key": {
+        "X": 190
+      }
+    },
+    {
+      "result": {
+        "id": 222,
+        "count": 1
+      },
+      "pattern": [
+        "X X",
+        "X X"
+      ],
+      "key": {
+        "X": 190
+      }
+    },
+    {
+      "result": {
+        "id": 239,
+        "count": 1
+      },
+      "pattern": [
+        "PPP",
+        "CIC",
+        "CRC"
+      ],
+      "key": {
+        "P": "#planks",
+        "C": 4,
+        "I": 206,
+        "R": 192
+      },
+      "note": "26.2 piston: vanilla 3 planks over 4 cobble + iron ingot + redstone"
+    },
+    {
+      "result": {
+        "id": 250,
+        "count": 1
+      },
+      "pattern": [
+        "SSS",
+        "R#R"
+      ],
+      "key": {
+        "S": 3,
+        "R": 192,
+        "#": 160
+      },
+      "note": "26.2 repeater: simplified vanilla (3 stone + 2 redstone + 1 stick)"
+    },
+    {
+      "result": {
+        "id": 242,
+        "count": 1
+      },
+      "pattern": [
+        "CCC",
+        "CCC",
+        "RIR"
+      ],
+      "key": {
+        "C": 4,
+        "R": 192,
+        "I": 206
+      },
+      "note": "26.2 observer: 6 cobble + 2 redstone + 1 iron ingot"
+    },
+    {
+      "result": {
+        "id": 244,
+        "count": 1
+      },
+      "pattern": [
+        "SSS",
+        "R#R"
+      ],
+      "key": {
+        "S": 3,
+        "R": 192,
+        "#": 193
+      },
+      "note": "26.2 comparator: lapis center = quartz substitute (simplified vanilla)"
+    },
+    {
+      "result": {
+        "id": 27,
+        "count": 1
+      },
+      "pattern": [
+        " R ",
+        "RGR",
+        " R "
+      ],
+      "key": {
+        "R": 192,
+        "G": 9
+      },
+      "note": "26.2 redstone lamp: vanilla diamond of 4 redstone around 1 glass"
+    },
+    {
+      "result": {
+        "id": 245,
+        "count": 16
+      },
+      "pattern": [
+        "I I",
+        "I#I",
+        "I I"
+      ],
+      "key": {
+        "I": 206,
+        "#": 160
+      },
+      "note": "26.2 rail: vanilla pattern"
+    },
+    {
+      "result": {
+        "id": 247,
+        "count": 6
+      },
+      "pattern": [
+        "G G",
+        "G#G",
+        "GRG"
+      ],
+      "key": {
+        "G": 189,
+        "#": 160,
+        "R": 192
+      },
+      "note": "26.2 powered rail: vanilla pattern"
+    },
+    {
+      "result": {
+        "id": 248,
+        "count": 6
+      },
+      "pattern": [
+        "I I",
+        "I3I",
+        "IRI"
+      ],
+      "key": {
+        "I": 206,
+        "3": 3,
+        "R": 192
+      },
+      "note": "26.2 detector rail: stone pressure-plate stand-in"
+    },
+    {
+      "result": {
+        "id": 250,
+        "count": 1
+      },
+      "pattern": [
+        " G ",
+        "SSS"
+      ],
+      "key": {
+        "G": 189,
+        "S": 3
+      },
+      "note": "26.2 brewing stand: gold rod = blaze rod substitute (no nether in game)"
+    },
+    {
+      "result": {
+        "id": 253,
+        "count": 1
+      },
+      "pattern": [
+        "O.O",
+        "DBD",
+        "O.O"
+      ],
+      "key": {
+        "O": 50,
+        "D": 190,
+        "B": 198
+      },
+      "note": "26.2 enchanting table: vanilla obsidian corners + diamonds + book"
+    },
+    {
+      "result": {
+        "id": 43,
+        "count": 3
+      },
+      "pattern": [
+        "G.G",
+        ".G."
+      ],
+      "key": {
+        "G": 9
+      },
+      "note": "26.2 glass bottle: vanilla V of 3 glass"
+    },
+    {
+      "result": {
+        "id": 41,
+        "count": 1
+      },
+      "pattern": [
+        "I I",
+        "III"
+      ],
+      "key": {
+        "I": 206
+      },
+      "note": "26.2 minecart: vanilla U of 5 iron ingots"
+    },
+    {
+      "result": {
+        "id": 206,
+        "count": 1
+      },
+      "pattern": [
+        "###",
+        "###",
+        "###"
+      ],
+      "key": {
+        "#": 111
+      },
+      "note": "V1: 9 iron nuggets -> iron ingot (vanilla)"
+    },
+    {
+      "result": {
+        "id": 189,
+        "count": 1
+      },
+      "pattern": [
+        "###",
+        "###",
+        "###"
+      ],
+      "key": {
+        "#": 112
+      },
+      "note": "V1: 9 gold nuggets -> gold ingot (vanilla)"
+    },
+    {
+      "result": {
+        "id": 259,
+        "count": 1
+      },
+      "pattern": [
+        "###",
+        "###",
+        "###"
+      ],
+      "key": {
+        "#": 113
+      },
+      "note": "W1 slime block: 9 slime balls (vanilla)"
+    },
+    {
+      "result": {
+        "id": 258,
+        "count": 1
+      },
+      "pattern": [
+        "##",
+        "##"
+      ],
+      "key": {
+        "#": 304
+      },
+      "note": "W1 honey block: 4 honey bottles (vanilla uses bottles; stand-in layout 2x2)"
+    },
+    {
+      "result": {
+        "id": 261,
+        "count": 1
+      },
+      "pattern": [
+        "PPP",
+        "PRP",
+        "PPP"
+      ],
+      "key": {
+        "P": "#planks",
+        "R": 192
+      },
+      "note": "W1 note block: 8 planks + redstone (vanilla)"
+    },
+    {
+      "result": {
+        "id": 262,
+        "count": 1
+      },
+      "pattern": [
+        "PPP",
+        "PDP",
+        "PPP"
+      ],
+      "key": {
+        "P": "#planks",
+        "D": 190
+      },
+      "note": "W1 jukebox: 8 planks + diamond (vanilla)"
+    },
+    {
+      "result": {
+        "id": 263,
+        "count": 1
+      },
+      "pattern": [
+        "SSS",
+        "S.S",
+        "SSS"
+      ],
+      "key": {
+        "S": 20
+      },
+      "note": "W1 lodestone: 8 stone bricks ring (mission stand-in; no chiseled source recipe)"
+    },
+    {
+      "result": {
+        "id": 264,
+        "count": 1
+      },
+      "pattern": [
+        " R ",
+        "RHR",
+        " R "
+      ],
+      "key": {
+        "R": 192,
+        "H": 75
+      },
+      "note": "W1 target: redstone cross around hay (vanilla)"
+    },
+    {
+      "result": {
+        "id": 273,
+        "count": 1
+      },
+      "pattern": [
+        "##",
+        "##"
+      ],
+      "key": {
+        "#": 301
+      },
+      "note": "W1 magma block: 4 magma cream (vanilla)"
+    },
+    {
+      "result": {
+        "id": 265,
+        "count": 2
+      },
+      "pattern": [
+        "Q",
+        "Q"
+      ],
+      "key": {
+        "Q": 156
+      },
+      "note": "W1 quartz pillar: 2 quartz blocks column (vanilla)"
+    },
+    {
+      "result": {
+        "id": 266,
+        "count": 4
+      },
+      "pattern": [
+        "##",
+        "##"
+      ],
+      "key": {
+        "#": 156
+      },
+      "note": "W1 quartz bricks: 4 quartz blocks (vanilla)"
+    },
+    {
+      "result": {
+        "id": 267,
+        "count": 4
+      },
+      "pattern": [
+        "##",
+        "##"
+      ],
+      "key": {
+        "#": 146
+      },
+      "note": "W1 polished granite: 4 granite (vanilla)"
+    },
+    {
+      "result": {
+        "id": 268,
+        "count": 4
+      },
+      "pattern": [
+        "##",
+        "##"
+      ],
+      "key": {
+        "#": 147
+      },
+      "note": "W1 polished diorite: 4 diorite (vanilla)"
+    },
+    {
+      "result": {
+        "id": 269,
+        "count": 4
+      },
+      "pattern": [
+        "##",
+        "##"
+      ],
+      "key": {
+        "#": 148
+      },
+      "note": "W1 polished andesite: 4 andesite (vanilla)"
+    },
+    {
+      "result": {
+        "id": 270,
+        "count": 4
+      },
+      "pattern": [
+        "##",
+        "##"
+      ],
+      "key": {
+        "#": 152
+      },
+      "note": "W1 prismarine bricks: 4 prismarine (stand-in; no prismarine shard item in game)"
+    },
+    {
+      "result": {
+        "id": 271,
+        "count": 4
+      },
+      "pattern": [
+        "##",
+        "##"
+      ],
+      "key": {
+        "#": 270
+      },
+      "note": "W1 dark prismarine: 4 prismarine bricks (stand-in; no shards item in game)"
+    },
+    {
+      "result": {
+        "id": 311,
+        "count": 1
+      },
+      "pattern": [
+        "P.P",
+        " P "
+      ],
+      "key": {
+        "P": "#planks"
+      },
+      "note": "W1 bowl: 3 planks in a V (vanilla)"
+    },
+    {
+      "result": {
+        "id": 314,
+        "count": 1
+      },
+      "pattern": [
+        "XXX",
+        "X#X",
+        "XXX"
+      ],
+      "key": {
+        "X": 189,
+        "#": 29
+      },
+      "note": "26.3 golden apple: vanilla 8 gold ingots around an apple"
+    },
+    {
+      "result": { "id": 315, "count": 1 },
+      "pattern": [ "D", "P", "S" ],
+      "key": { "D": 190, "P": 152, "S": 160 },
+      "note": "R3 trident (custom: no vanilla recipe) - diamond tip + prismarine body + stick handle, vertical column"
+    },
+    {
+      "result": { "id": 316, "count": 1 },
+      "pattern": [ "ISI", "#S#", " # " ],
+      "key": { "I": 206, "S": 199, "#": 160 },
+      "note": "R3 crossbow (vanilla, tripwire hook -> extra iron)"
+    },
+    {
+      "result": { "id": 317, "count": 1 },
+      "pattern": [ "PIP", "PPP", " P " ],
+      "key": { "P": "#planks", "I": 206 },
+      "note": "R3 shield (vanilla)"
+    },
+    {
+      "result": { "id": 318, "count": 1 },
+      "pattern": [ "L L", "LLL", "D D" ],
+      "key": { "L": 202, "D": 190 },
+      "note": "R3 elytra (custom: no phantom membrane in game - leather wings + diamond ribs)"
+    },
+    {
+      "result": { "id": 319, "count": 3 },
+      "pattern": [ "P", "G" ],
+      "key": { "P": 197, "G": 203 },
+      "note": "R3 firework rocket (vanilla: paper over gunpowder, 3 per craft)"
+    },
+    {
+      "result": { "id": 320, "count": 1 },
+      "pattern": [ "L L", "LLL", "I I" ],
+      "key": { "L": 202, "I": 206 },
+      "note": "R3 saddle (custom: vanilla has none - leather seat + iron frame)"
+    },
+    {
+      "result": { "id": 321, "count": 1 },
+      "pattern": [ "I I", "III", "III" ],
+      "key": { "I": 206 },
+      "note": "R3 iron horse armor (custom)"
+    },
+    {
+      "result": { "id": 322, "count": 1 },
+      "pattern": [ "I I", "III", "III" ],
+      "key": { "I": 189 },
+      "note": "R3 golden horse armor (custom)"
+    },
+    {
+      "result": { "id": 323, "count": 1 },
+      "pattern": [ "I I", "III", "III" ],
+      "key": { "I": 190 },
+      "note": "R3 diamond horse armor (custom)"
+    },
+    {
+      "result": { "id": 324, "count": 1 },
+      "pattern": [ "SS ", "SB ", "  S" ],
+      "key": { "S": 199, "B": 113 },
+      "note": "R3 lead (vanilla: 4 string + slimeball)"
+    },
+    {
+      "result": { "id": 325, "count": 1 },
+      "pattern": [ "P", "I" ],
+      "key": { "P": 197, "I": 206 },
+      "note": "R3 name tag (custom)"
+    },
+    {
+      "result": { "id": 342, "count": 1 },
+      "pattern": [ "  #", " #s", "# s" ],
+      "key": { "#": 160, "s": 199 },
+      "note": "R3 fishing rod (vanilla: 3 sticks + 2 string diagonals)"
+    },
+    {
+      "result": { "id": 354, "count": 1 },
+      "pattern": [ "F", "S", "C" ],
+      "key": { "F": 201, "S": 160, "C": 249 },
+      "note": "R3 brush (vanilla: feather + stick + copper; raw copper = no copper ingot item)"
+    },
+    {
+      "result": { "id": 356, "count": 1 },
+      "pattern": [ "L L", "L L", "SSS" ],
+      "key": { "L": 202, "S": 199 },
+      "note": "R3 backpack (custom bundle: leather body + string seams)"
+    },
+    {
+      "result": { "id": 359, "count": 1 },
+      "pattern": [ "BBB", "BBB", " b " ],
+      "key": { "B": 358, "b": 311 },
+      "note": "R3 beetroot soup (vanilla: 6 beetroot + bowl)"
+    },
+    {
+      "result": { "id": 277, "count": 1 },
+      "pattern": [ "L L", "LFL", "L L" ],
+      "key": { "L": "#logs", "F": 78 },
+      "note": "R3 smoker (vanilla: 4 logs around a furnace)"
+    },
+    {
+      "result": { "id": 278, "count": 1 },
+      "pattern": [ "I I", "ICI", " I " ],
+      "key": { "I": 206, "C": 108 },
+      "note": "R3 hopper (vanilla: 5 iron + chest)"
+    },
+    {
+      "result": { "id": 279, "count": 1 },
+      "pattern": [ "C", "C", "C" ],
+      "key": { "C": 249 },
+      "note": "R3 lightning rod (vanilla: 3 copper; raw copper = no copper ingot item)"
+    },
+    {
+      "result": { "id": 310, "count": 1 },
+      "pattern": [ "W", "C", "W" ],
+      "key": { "W": 86, "C": 108 },
+      "note": "R3 shulker box (custom: no shulker shells - purple wool lid on a chest)"
+    },
+    {
+      "result": { "id": 311, "count": 1 },
+      "pattern": [ "OOO", "OEO", "OOO" ],
+      "key": { "O": 50, "E": 241 },
+      "note": "R3 ender chest (vanilla: 8 obsidian + ender pearl)"
+    },
+    {
+      "result": { "id": 276, "count": 1 },
+      "pattern": [ "LLL", "SCS", " S " ],
+      "key": { "L": "#logs", "S": 160, "C": 188 },
+      "note": "R3 campfire (vanilla: 3 logs + 1 coal + 3 sticks)"
+    },
+    {
+      "result": { "id": 313, "count": 1 },
+      "pattern": [ "###", "#L#", "###" ],
+      "key": { "#": 160, "L": 202 },
+      "note": "R3 item frame (vanilla: 8 sticks + leather)"
+    },
+    {
+      "result": { "id": 314, "count": 1 },
+      "pattern": [ "###", "#W#", "###" ],
+      "key": { "#": 160, "W": 80 },
+      "note": "R3 painting (vanilla: 8 sticks + wool)"
+    },
+    {
+      "result": { "id": 349, "count": 1 },
+      "pattern": [ "PPP", "P1P", "PPP" ],
+      "key": { "P": "#planks", "1": 312 },
+      "note": "R3 disc (blocks) (custom: press a new record around disc 13)"
+    },
+    {
+      "result": { "id": 350, "count": 1 },
+      "pattern": [ "PPP", "P1P", "PPP" ],
+      "key": { "P": "#planks", "1": 313 },
+      "note": "R3 disc (chirp) (custom: pressed around disc cat)"
+    },
+    {
+      "result": { "id": 351, "count": 1 },
+      "pattern": [ "PPP", "P1P", "PPP" ],
+      "key": { "P": "#planks", "1": 349 },
+      "note": "R3 disc (far) (custom: pressed around disc blocks)"
+    }
+  ],
+  "shapeless": [
+    {
+      "result": {
+        "id": 8,
+        "count": 4
+      },
+      "ingredients": [
+        6
+      ]
+    },
+    {
+      "result": {
+        "id": 69,
+        "count": 4
+      },
+      "ingredients": [
+        67
+      ]
+    },
+    {
+      "result": {
+        "id": 72,
+        "count": 4
+      },
+      "ingredients": [
+        70
+      ]
+    },
+    {
+      "result": {
+        "id": 109,
+        "count": 1
+      },
+      "ingredients": [
+        206,
+        194
+      ]
+    },
+    {
+      "result": {
+        "id": 148,
+        "count": 2
+      },
+      "ingredients": [
+        147,
+        4
+      ]
+    },
+    {
+      "result": {
+        "id": 240,
+        "count": 1
+      },
+      "ingredients": [
+        239,
+        202
+      ],
+      "note": "26.2 sticky piston: leather = slimeball substitute (no slime in game)"
+    },
+    {
+      "result": {
+        "id": 42,
+        "count": 2
+      },
+      "ingredients": [
+        204
+      ],
+      "note": "26.2 sugar: wheat = sugarcane substitute (no sugarcane in game)"
+    },
+    {
+      "result": {
+        "id": 111,
+        "count": 9
+      },
+      "ingredients": [
+        206
+      ],
+      "note": "V1: iron ingot -> 9 iron nuggets (vanilla)"
+    },
+    {
+      "result": {
+        "id": 112,
+        "count": 9
+      },
+      "ingredients": [
+        189
+      ],
+      "note": "V1: gold ingot -> 9 gold nuggets (vanilla)"
+    },
+    {
+      "result": {
+        "id": 300,
+        "count": 2
+      },
+      "ingredients": [
+        114
+      ],
+      "note": "W1 blaze powder: blaze rod -> 2 (vanilla)"
+    },
+    {
+      "result": {
+        "id": 301,
+        "count": 1
+      },
+      "ingredients": [
+        113,
+        300
+      ],
+      "note": "W1 magma cream: slime ball + blaze powder (vanilla)"
+    },
+    {
+      "result": {
+        "id": 308,
+        "count": 3
+      },
+      "ingredients": [
+        203,
+        300,
+        188
+      ],
+      "note": "W1 fire charge: gunpowder + blaze powder + coal (vanilla)"
+    },
+    {
+      "result": { "id": 352, "count": 1 },
+      "ingredients": [198, 201, 341],
+      "note": "R3 book and quill: book + feather + ink substitute (black dye from charcoal)"
+    },
+    {
+      "result": { "id": 360, "count": 1 },
+      "ingredients": [73, 42, 305],
+      "note": "R3 pumpkin pie: pumpkin + sugar + sweet berries (no egg item in game)"
+    },
+    {
+      "result": { "id": 357, "count": 1 },
+      "ingredients": [358],
+      "note": "R3 beetroot seeds: craftable fallback for the crop drop loop"
+    },
+    {
+      "result": { "id": 326, "count": 1 },
+      "ingredients": [200],
+      "note": "R3 white dye: bone (bone meal substitute)"
+    },
+    {
+      "result": { "id": 330, "count": 1 },
+      "ingredients": [88],
+      "note": "R3 yellow dye: dandelion"
+    },
+    {
+      "result": { "id": 340, "count": 1 },
+      "ingredients": [17],
+      "note": "R3 red dye: red flower"
+    },
+    {
+      "result": { "id": 339, "count": 1 },
+      "ingredients": [48],
+      "note": "R3 green dye: cactus"
+    },
+    {
+      "result": { "id": 337, "count": 1 },
+      "ingredients": [193],
+      "note": "R3 blue dye: lapis lazuli"
+    },
+    {
+      "result": { "id": 341, "count": 1 },
+      "ingredients": [188],
+      "note": "R3 black dye: coal (charcoal/ink substitute)"
+    },
+    {
+      "result": { "id": 327, "count": 2 },
+      "ingredients": [340, 330],
+      "note": "R3 orange dye: red + yellow"
+    },
+    {
+      "result": { "id": 332, "count": 2 },
+      "ingredients": [340, 326],
+      "note": "R3 pink dye: red + white"
+    },
+    {
+      "result": { "id": 336, "count": 2 },
+      "ingredients": [340, 337],
+      "note": "R3 purple dye: red + blue"
+    },
+    {
+      "result": { "id": 328, "count": 2 },
+      "ingredients": [336, 332],
+      "note": "R3 magenta dye: purple + pink"
+    },
+    {
+      "result": { "id": 329, "count": 2 },
+      "ingredients": [337, 326],
+      "note": "R3 light blue dye: blue + white"
+    },
+    {
+      "result": { "id": 335, "count": 2 },
+      "ingredients": [337, 339],
+      "note": "R3 cyan dye: blue + green"
+    },
+    {
+      "result": { "id": 331, "count": 2 },
+      "ingredients": [339, 326],
+      "note": "R3 lime dye: green + white"
+    },
+    {
+      "result": { "id": 333, "count": 2 },
+      "ingredients": [341, 326],
+      "note": "R3 gray dye: black + white"
+    },
+    {
+      "result": { "id": 334, "count": 2 },
+      "ingredients": [333, 326],
+      "note": "R3 light gray dye: gray + white"
+    },
+    {
+      "result": { "id": 326, "count": 1 },
+      "ingredients": [334, 326],
+      "note": "R3 white dye back-mix: light gray + white"
+    },
+    {
+      "result": { "id": 288, "count": 1 },
+      "ingredients": [80, 328],
+      "note": "R3 magenta wool: dye white wool"
+    },
+    {
+      "result": { "id": 289, "count": 1 },
+      "ingredients": [80, 329],
+      "note": "R3 light blue wool: dye white wool"
+    },
+    {
+      "result": { "id": 290, "count": 1 },
+      "ingredients": [80, 331],
+      "note": "R3 lime wool: dye white wool"
+    },
+    {
+      "result": { "id": 291, "count": 1 },
+      "ingredients": [80, 332],
+      "note": "R3 pink wool: dye white wool"
+    },
+    {
+      "result": { "id": 292, "count": 1 },
+      "ingredients": [80, 333],
+      "note": "R3 gray wool: dye white wool"
+    },
+    {
+      "result": { "id": 293, "count": 1 },
+      "ingredients": [80, 334],
+      "note": "R3 light gray wool: dye white wool"
+    },
+    {
+      "result": { "id": 294, "count": 1 },
+      "ingredients": [80, 335],
+      "note": "R3 cyan wool: dye white wool"
+    },
+    {
+      "result": { "id": 295, "count": 1 },
+      "ingredients": [80, 338],
+      "note": "R3 brown wool: dye white wool (brown dye is creative-only otherwise)"
+    }
+  ],
+  "smelting": [
+    {
+      "in": 14,
+      "out": 206
+    },
+    {
+      "in": 254,
+      "out": 206
+    },
+    {
+      "in": 51,
+      "out": 189
+    },
+    {
+      "in": 255,
+      "out": 189
+    },
+    {
+      "in": 223,
+      "out": 249
+    },
+    {
+      "in": 225,
+      "out": 206
+    },
+    {
+      "in": 227,
+      "out": 189
+    },
+    {
+      "in": 226,
+      "out": 249
+    },
+    {
+      "in": 249,
+      "out": 154
+    },
+    {
+      "in": 195,
+      "out": 196
+    },
+    {
+      "in": 4,
+      "out": 3
+    },
+    {
+      "in": 3,
+      "out": 157
+    },
+    {
+      "in": 5,
+      "out": 9
+    },
+    {
+      "in": 6,
+      "out": 250
+    },
+    {
+      "in": 67,
+      "out": 250
+    },
+    {
+      "in": 70,
+      "out": 250
+    },
+    {
+      "in": 102,
+      "out": 103
+    },
+    {
+      "in": 245,
+      "out": 103
+    },
+    {
+      "in": 97,
+      "out": 98
+    },
+    {
+      "in": 241,
+      "out": 98
+    },
+    {
+      "in": 93,
+      "out": 94
+    },
+    {
+      "in": 244,
+      "out": 94
+    },
+    {
+      "in": 99,
+      "out": 100
+    },
+    {
+      "in": 95,
+      "out": 96
+    },
+    {
+      "in": 64,
+      "out": 11
+    },
+    {
+      "in": 20,
+      "out": 256,
+      "count": 1,
+      "note": "W1 cracked stone bricks: smelt stone bricks (vanilla)"
+    }
+  ],
+  "fuel": [
+    {
+      "id": 188,
+      "seconds": 80
+    },
+    {
+      "id": 125,
+      "seconds": 80
+    },
+    {
+      "id": 62,
+      "seconds": 800
+    },
+    {
+      "id": 8,
+      "seconds": 15
+    },
+    {
+      "id": 69,
+      "seconds": 15
+    },
+    {
+      "id": 72,
+      "seconds": 15
+    },
+    {
+      "id": 6,
+      "seconds": 15
+    },
+    {
+      "id": 67,
+      "seconds": 15
+    },
+    {
+      "id": 70,
+      "seconds": 15
+    },
+    {
+      "id": 21,
+      "seconds": 15
+    },
+    {
+      "id": 77,
+      "seconds": 15
+    },
+    {
+      "id": 108,
+      "seconds": 15
+    },
+    {
+      "id": 115,
+      "seconds": 15
+    },
+    {
+      "id": 127,
+      "seconds": 7.5
+    },
+    {
+      "id": 91,
+      "seconds": 5
+    },
+    {
+      "id": 92,
+      "seconds": 5
+    },
+    {
+      "id": 160,
+      "seconds": 5
+    },
+    {
+      "id": 123,
+      "seconds": 300
+    },
+    {
+      "id": 176,
+      "seconds": 15
+    },
+    {
+      "id": 161,
+      "seconds": 10
+    },
+    {
+      "id": 162,
+      "seconds": 10
+    },
+    {
+      "id": 163,
+      "seconds": 10
+    },
+    {
+      "id": 164,
+      "seconds": 10
+    },
+    {
+      "id": 165,
+      "seconds": 10
+    }
+  ]
+}
