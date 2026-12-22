@@ -1,328 +1,228 @@
-# AtlasCraft 2.6
+<p align="center"><img src="docs/logo.png" alt="AtlasCraft" width="640"></p>
 
-A Minecraft-like voxel sandbox game written in **pure Java** on top of
-**LWJGL 3 (OpenGL 3.3 core)** — the same libraries the real Minecraft uses.
-No external assets: every texture is generated procedurally at startup.
-One runnable JAR, zero dependencies to install.
+<p align="center">
+  <img src="https://img.shields.io/badge/version-alpha%200.3.0-blueviolet" alt="Version alpha 0.3.0">
+  <img src="https://img.shields.io/badge/license-MIT-green" alt="License MIT">
+  <img src="https://img.shields.io/badge/Java-27-orange" alt="Java 27">
+  <img src="https://img.shields.io/badge/LWJGL-3.4.3-red" alt="LWJGL 3.4.3">
+  <img src="https://img.shields.io/badge/built%20by%20AI%20·%201.5B%2B%20tokens-informational" alt="Built by AI - 1.5B+ tokens">
+</p>
 
-![Plains](screenshot-1-plains.png)
-![Night](screenshot-2-night.png)
+<h1 align="center">AtlasCraft</h1>
 
-## What's inside
+**AtlasCraft** is a Minecraft-style voxel sandbox written in **pure Java** on top of
+**LWJGL 3.4.3 (OpenGL 3.3 core)** — the same libraries the real game uses. It ships
+as **one runnable JAR with every library, native and asset bundled**: no installers,
+no downloads, no setup. And it has one more twist:
 
-### Classic main menu & options (new)
-- **Live 3D panorama** behind the menu — the real world renders with a
-  slowly rotating camera, darkened for readability, exactly like the
-  classic main menu
-- **Blocky extruded logo + yellow splash text** (rotated, pulsing, picked
-  at random every time you reach the title)
-- **Classic buttons** (200 x 20 GUI px, gap 4): Singleplayer / Multiplayer /
-  Realms (greyed out, not supported) / Options… + Quit Game, with the
-  grey stone look, black border, bevel, dark text shadow, bluish hover
-  tint and pressed state
-- **Create World screen**: type a numeric or text seed (empty = random) or
-  **Load Last Save**
-- **Multiplayer screen**: host a LAN world or join `host:port` from the menu
-- **Options screen** with classic sliders (render distance, FOV, mouse
-  sensitivity, **Brightness / gamma** — lifts the dark cave floor
-  Minecraft-style from "Moody" to "Bright", whites stay white and the
-  night sky is not washed out), GUI Scale (Auto/1-4), Fullscreen,
-  Invert Y / VSync / Show FPS — persisted to `options.txt` and applied
-  instantly
-- **GUI scaling**: integer pixel scaling keeps the classic proportions
-  (200x20 buttons, 182x22 hotbar, 18x18 slots) sharp at any resolution
-  (1920x1080, 1600x900, 1366x768, 1280x720 — auto picks the largest scale
-  that keeps a 320x240 GUI viewport, like the original)
-- **Pause menu** with buttons: Back to Game, Options, Save World,
-  Save & Quit to Title; **death screen** with Respawn / Title Screen
+> Every line of it was written by AI. Not assisted by AI — **built by AI**, end to
+> end: engine, renderer, world generator, multiplayer, save format, music, tests,
+> packaging. A human developer directed the whole thing.
 
-### Classic HUD (new)
-- **Hotbar 182 x 22** flush against the bottom, 9 x 20px slots, isometric
-  block icons, stack counts with shadow, white selection frame
-- **10 hearts** (2 hp each) left, **10 hunger icons** right, **green XP
-  bar** above the hotbar — all drawn as pixel sprites
-- **Crosshair** exactly centered, drawn with inverted blending so it reads
-  on any background
-- **Classic hold-to-mine**: blocks take time to break (hardness table per
-  block; bedrock unbreakable), the targeted block shows the 10-stage
-  destroy overlay while you hold the button, creative mode breaks
-  instantly
-- Craftable **redstone lamp** lights up, **levers** toggle with a right
-  click, **redstone wire** carries signal (strength 15, -1 per wire step)
-- An **event bus** (block placed/broken, entity spawned/damaged, item
-  collected, inventory changed, crafted) keeps UI/audio/gameplay decoupled
-- Upgraded **F3 debug overlay**: FPS, XYZ, facing direction, chunk, biome,
-  light, seed, save format, GUI scale, chunk queues and rendered vertex
-  counts
+---
 
-### Voxel engine & chunk management
-- 16 x 356 x 16 chunks streamed around the player with a **background
-  generation thread** (terrain + lighting + meshing run off the main
-  thread; the GPU upload happens on the render thread)
-- **Greedy meshing**: coplanar faces of equal lighting merge into large
-  quads (a 12-block flat wall meshes to ~80% fewer vertices); the shader
-  re-tiles textures across merged quads via `fract()`
-- Face-culled meshes with per-vertex **smooth lighting + ambient occlusion**
-- Chunk load/unload, per-frame budgets, dirty-mesh re-batching, stale-task
-  invalidation (world epochs)
+## How this project is built
 
-### Procedural world generation
-- Seeded value/Perlin noise: continents, hills, mountains, oceans, beaches
-- **Climate biomes**: Plains, Forest, Desert and Snow (temperature +
-  humidity noise), snowy mountain caps
-- 3D-noise caves, **coal / iron ore veins**, rare **glowstone pockets**,
-  oak trees, flowers and tall grass
-- Rare **ruins** (stone-brick platform with pillars, a glowing core and a
-  crafting table) placed deterministically per region
-- `generatorVersion` stored in the save; the same seed always generates the
-  same world (verified by a self-test)
+AtlasCraft is an AI-assisted rebuild of a Minecraft-like game. The developer,
+**SersegMD (Mohamed Djihad Serseg)**, designs the game, directs the work and
+quality-checks every build (directing largely in Darija); the code itself is
+written, tested, debugged and packaged **entirely by AI coding agents** across
+hundreds of iterations.
 
-### Physics, fluids & gravity blocks
-- Swept axis-separated AABB collision (shared by player, mobs and items)
-- Walking, sprinting, jumping, swimming with buoyancy, creative flight
-  (double-tap Space), **fall damage**, knockback
-- **Falling blocks**: sand and gravel drop when their support is removed
-- **Water flow**: dig next to an ocean and it floods in — sideways spread
-  carries a decreasing budget so oceans never drain (scheduled, deduped,
-  budget-capped tick queue)
+- **Models in the loop:** **GLM 5.3 Flash**, **GLM 5.3**, **GLM 5.4** and **Fable 5.2**
+- **Scale:** over **1.5 billion tokens** consumed across the project so far
+- **Every release is machine-verified:** a **1000+-check headless selftest suite**
+  (`--selftest`), scripted smoke tests, and screenshot pixel verification of the
+  rendered output
 
-### Inventory & crafting
-- 36-slot survival inventory (9 hotbar + 27 storage), stack merging,
-  right-click split, cursor stack
-- **2x2 crafting grid** in the inventory (E) and a **3x3 grid** when you
-  right-click a crafting table
-- Shaped recipes incl. 3x3-exclusive ones: lever, redstone lamp, glass
-  batch, grass block (see the tables below)
-- Blocks drop as physical item entities when broken (grass → dirt,
-  stone → cobble)
+The result is not a toy demo — it is a full survival sandbox with crafting, mobs,
+redstone, villages, multiplayer, an in-game computer, and a world generator that
+follows a Minecraft-Java-1.18-style specification.
 
-### Mobs & AI
-- **Pigs** wander in daylight and flee when hurt; **sheep** graze on grass
-- **Zombies** spawn only in darkness, **navigate with A\* pathfinding**
-  (bounded node budget, periodic replanning, jump-over obstacles), chase
-  the nearest player (including networked ones) and attack in melee
-- Light-level based spawn/despawn rules, mob cap, health, damage flash
+## Screenshots
 
-### Multiplayer & networking
-- **"Open to LAN"** from the Multiplayer menu (or F6 / `--host`) — other
-  players join with `--connect <ip>` or through the menu
-- TCP protocol with length-prefixed packets: welcome, chunk streaming
-  (run-length encoded), block changes, chat, time sync, player and mob
-  state at 5 Hz
-- Server-authoritative blocks, interpolated remote players and mobs,
-  chat with commands (`/help`, `/give`, `/time`, `/tp`, `/seed`,
-  `/creative`, `/clear`), graceful disconnects, death & respawn sync
+| Plains at noon | Night falls | Title menu |
+|---|---|---|
+| ![](docs/screenshots/screenshot-1-plains.png) | ![](docs/screenshots/screenshot-2-night.png) | ![](docs/screenshots/screenshot-3-title-menu.png) |
+| **Crafting table** | **Inventory** | **Options** |
+| ![](docs/screenshots/screenshot-5-crafting-table.png) | ![](docs/screenshots/screenshot-7-inventory.png) | ![](docs/screenshots/screenshot-4-options.png) |
 
-### Rendering & lighting
-- **Flood-fill light propagation** (the classic algorithm): sunlight
-  columns + BFS spread, torch (14), glowstone (15) and lit redstone lamp
-  block light, two light channels per chunk, exact relighting on edits
-- Day/night cycle drives sky brightness; caves are dark, torches glow
-- Smooth per-vertex lighting + ambient occlusion, distance fog,
-  animated sky: sun, moon, stars, sunset colors
-- Underwater tint, damage flash, block outline on the targeted block
+More captures — debug overlay, the visual test scene, forest and ocean biomes —
+live in [`docs/screenshots/`](docs/screenshots/).
 
-### Save / load system
-- Auto-save every 2 minutes and on exit; F5 / F9 quick save & load
-- **Region-file format v3**: edited chunks are grouped 32x32 per region
-  file (`saves/world/region/r.RX.RZ.vxr`), each record gzip-compressed and
-  CRC32-checked; writes are atomic (temp file + move), so a crash never
-  destroys the previous copy
-- `saves/world/world.meta` stores seed, generator version and time;
-  `player/player.dat` and `mobs.dat` store the player and mobs
-- Only modified chunks are saved; unmodified terrain regenerates
-  deterministically from the seed; legacy v1/v2 `world.dat` saves still
-  load (first save migrates them)
+## Features
 
-## Requirements
+| Area | Highlights |
+|---|---|
+| **Voxel engine** | 16×356×16 chunks streamed by a background generation thread · greedy meshing (a flat wall meshes to ~80% fewer vertices) · per-vertex smooth lighting + ambient occlusion · classic flood-fill light (sky + block channels, torches 14, glowstone 15) · distance fog · animated sky with sun, moon, stars and sunset colors · underwater tint |
+| **Menus & HUD** | Custom ATLASCRAFT logo, splash text and a **fixed-seed live 3D panorama** behind the menu · classic 200×20 buttons, sliders and GUI scaling · brightness/gamma slider (Moody → Bright) · options persisted to `options.txt` · hotbar, hearts, hunger, XP bar, crosshair · F3 debug overlay (FPS, XYZ, biome, light, chunk queues) · **red SersegMD boot loader** shown while assets bake |
+| **World generation** | A 1.18-style spec generator (see [`docs/WORLDGEN.md`](docs/WORLDGEN.md)): **14 climate biomes**, 3D-density terrain with **cliff overhangs**, cheese/spaghetti/noodle caves, **sealed aquifers**, frozen oceans, lava lakes, uniform sea level |
+| **Ores & structures** | 12+ ore features with per-feature RNG streams and vanilla-style Y envelopes — **diamond bottom-weighted deep underground**, **emerald mountains-only** · villages, desert temples, shipwrecks, icebergs, coral reefs, castles, mineshafts and dungeons (monster rooms) |
+| **Gameplay** | Survival & creative (double-tap Space to fly) · hardness-based mining with the 10-stage break overlay · 2×2 and 3×3 crafting with a **recipe book** · furnace smelting · 36-slot inventory + armor slots · enchanting · **six potions** (speed, strength, regeneration, night vision, fire resistance, water base) · beds you can sleep in · XP orbs · advancement/achievement toasts |
+| **Mobs & life** | **21 mob types** — pig, sheep, cow, chicken, wolf, horse, camel, llama, cat, bee, dolphin, axolotl, villager, iron/snow golem, zombie, skeleton, spider, creeper, pillager, wither · A* pathfinding, light-level spawn rules, mob cap, village raids · **all animals can swim** · boats and minecarts · arrows, snowballs, tridents, fishing rod, fireworks, wither skulls |
+| **Redstone & machines** | Levers, wire (strength 15, −1 per step) and lamps · hoppers · music/note blocks · command blocks · fire spread, falling sand/gravel, copper oxidation |
+| **Weather & seasons** | Rain and **thunderstorms**, day/night cycle of **15 minutes of day + 15 minutes of night** (`DAY_LENGTH = 1800 s`), and full four-season progression |
+| **MineOS computer** | A working in-game computer: desktop, Notepad, and playable **Snake, Pong, Breakout, Gap, Tetris, Minesweeper** plus **MiniCraft** — a mini 2D Minecraft inside your Minecraft |
+| **Multiplayer** | **Open to LAN** from the menu or F6 · TCP with length-prefixed packets, RLE chunk streaming, server-authoritative blocks · interpolated remote players and mobs · chat with commands `/help` `/give` `/time` `/tp` `/seed` `/creative` `/clear` |
+| **Persistence** | Region-file format v3 (32×32 chunks per region, gzip + CRC32, atomic writes) · auto-save every 2 minutes, F5/F9 quick save & load · only edited chunks stored — the rest regenerates deterministically from the seed · legacy saves import on first save |
+| **Audio** | Bundled soundtrack: **minecraft.ogg** in the menu, **os_piano.ogg** in the world · sound effects synthesized at startup · random ambient loops removed for a clean soundscape |
 
-- **Java 17 or newer** (built with JDK 27, bytecode target 17)
-- Windows / Linux / macOS (native libraries for all three are bundled)
-- A GPU (or CPU driver) with OpenGL 3.3 support
+## World generation
 
-## Quick start (Windows)
+The generator (`docs/WORLDGEN.md`, generator **v8**) is a faithful in-house take on
+the Minecraft Java 1.18 world-gen specification, mapped onto AtlasCraft's
+356-block-tall world with sea level 96:
 
-1. Install Java 17+ if you do not have it: https://adoptium.net
-2. Double-click `AtlasCraft.jar` — the **main menu** opens; pick
-   **Singleplayer** to create a world (or load your save).
+- **Climate-parameter biome selection** — temperature, humidity, erosion and
+  weirdness fields pick from 14 biomes (Ocean, Deep Ocean, Beach, River, Plains,
+  Forest, Dense Forest, Desert, Jungle, Savanna, Taiga, Snowy Plains, Mountains,
+  Swamp) with smooth border blending.
+- **3D density terrain** — a rockiness-gated 3D noise layer raises ledges, cliff
+  fronts, arches and true overhangs; surface rules run on the *actual* carved top,
+  so trees and decor never float.
+- **Carvers before ores** — cheese caverns, spaghetti tunnels, worms, noodles and
+  winding entrances, all sampled on a seamless global lattice; lava lakes below
+  y ≤ 11.
+- **Aquifers** — deep pockets flood up to a local water table, then a unique
+  6-neighbour seal fixpoint guarantees they can never leak into oceans or caves.
+- **Per-feature ore placement** — every ore is an independent feature with its own
+  RNG stream (`seed ^ chunk ^ salt`), attempts, vein shape and vanilla Y envelope:
+  coal trapezoids high up, iron in three bands, diamond bottom-weighted below
+  y 16, emerald only in mountain stone, lapis peaking at y 0.
+- **Determinism** — every column value is a pure function of (x, z, seed); per-feature
+  streams are keyed per chunk, so thread scheduling can never change a world. The
+  same seed always builds the same world, and the selftest proves it.
 
-From a terminal (same on Linux/macOS with `run.sh`):
+## Getting started
 
-```bat
-java -jar AtlasCraft.jar
+**Requirements:** JDK **27 or newer**, Windows / Linux / macOS (natives for all
+three are bundled), a GPU or CPU driver with OpenGL 3.3.
+
+**Linux / macOS**
+
+```bash
+./build.sh                 # builds AtlasCraft.jar (needs only a JDK, no Maven)
+./run.sh                   # or: java -jar AtlasCraft.jar
 ```
 
-## Multiplayer in 3 steps
+**Windows**
 
-1. Player 1 (host): **Multiplayer → Host New World (LAN)**, or press **F6**
-   in-game. The chat shows the port (default **25565**).
-2. Player 2 (same LAN): **Multiplayer → Join Server**, type
-   `192.168.x.x:25565` (or run `java -jar AtlasCraft.jar --connect 192.168.x.x`).
-3. Same PC test: run two instances, host with `--host`, second with
-   `--connect localhost`.
+```bat
+build.bat
+run.bat
+```
+
+**Maven (optional):** `mvn package` produces the shaded fat jar in `target/`.
+
+Double-clicking `AtlasCraft.jar` also works — the title menu opens, pick
+**Singleplayer** to create a world.
+
+### Command-line options
+
+```text
+java -jar AtlasCraft.jar [--seed N] [--rd N] [--fresh] [--time 0..1]
+                         [--host] [--connect IP[:PORT]] [--name X] [--port P]
+                         [--yaw D] [--pitch D] [--held item]
+                         [--ui title|create|multiplayer|options|play|inv|inv3|
+                               chat|pause|dead|mine]
+                         [--scene] [--debug] [--screenshot FILE] [--frames N]
+java -jar AtlasCraft.jar --selftest
+```
+
+| Option | Effect |
+|---|---|
+| `--seed N` | Generate from a specific seed (also prefills the Create World field) |
+| `--rd N` | Render distance in chunks (default 6; lower it on weak hardware) |
+| `--fresh` | Ignore the existing save and start a new world |
+| `--time 0..1` | Start at a given time of day (0.30 = morning) |
+| `--host` / `--connect IP` | Host a LAN world / join one (IP:PORT supported) |
+| `--name X` / `--port P` | Player name / host port (default 25565) |
+| `--held item` | Start holding a specific item in the hotbar |
+| `--scene` | Build the visual test scene (every block, lighting cases, water pool) |
+| `--screenshot FILE --frames N` | Headless capture after N frames (used by QA) |
+| `--selftest` | Run the full engine self-test suite (1000+ checks) and exit |
 
 ## Controls
 
-| Key / mouse        | Action                                        |
-|--------------------|-----------------------------------------------|
-| `W` `A` `S` `D`    | Move                                          |
-| Mouse              | Look around                                   |
-| `Space`            | Jump / swim up / fly up                       |
-| `Space` ×2         | Toggle flight                                 |
-| `Shift`            | Fly down                                      |
-| `Ctrl`             | Sprint                                        |
-| Left click (hold)  | Mine block (with break-progress overlay) / attack mob |
-| Right click        | Place block / toggle lever / open crafting table |
-| `1`–`9`, wheel     | Select hotbar slot                            |
-| `E`                | Inventory + 2x2 crafting (Esc/E closes)       |
-| Right-click table  | 3x3 crafting screen                           |
-| `T` / `/`          | Chat / command                                |
-| `R`                | Respawn (when dead)                           |
-| `F11`              | Toggle fullscreen (anywhere)                  |
-| `F6`               | Open to LAN (multiplayer)                     |
-| `F3`               | Debug overlay (FPS, heap, queues, vertices)   |
-| `F5` / `F9`        | Save world / load world                       |
-| `Esc`              | Pause menu (release mouse)                    |
-| Close window       | Quit (auto-saves)                             |
+| Key / mouse | Action |
+|---|---|
+| `W` `A` `S` `D` | Move |
+| Mouse | Look around |
+| `Space` | Jump / swim up / fly up |
+| `Space` ×2 | Toggle flight (creative) |
+| `Shift` | Fly down / sneak |
+| `Ctrl` | Sprint |
+| Left click (hold) | Mine block (break-progress overlay) / attack mob |
+| Right click | Place block / use item / open crafting table |
+| `1`–`9`, wheel | Select hotbar slot |
+| `E` | Inventory + 2×2 crafting (Esc/E closes) |
+| Right-click table | 3×3 crafting screen |
+| `T` / `/` | Chat / command |
+| `R` | Respawn (when dead) |
+| `F11` | Toggle fullscreen |
+| `F6` | Open to LAN (multiplayer) |
+| `F3` | Debug overlay (FPS, heap, queues, vertices) |
+| `F5` / `F9` | Save world / load world |
+| `Esc` | Pause menu (release mouse) |
+| Close window | Quit (auto-saves) |
 
-## Command-line options
+## Project layout
 
-```
-java -jar AtlasCraft.jar [--seed N] [--rd N] [--fresh] [--time 0..1]
-                        [--host] [--connect IP[:PORT]] [--name X] [--port P]
-                        [--yaw D] [--pitch D] [--ui title|create|multiplayer|
-                            options|play|inv|inv3|chat|pause|dead|mine]
-                        [--scene] [--debug] [--screenshot FILE] [--frames N]
-java -jar AtlasCraft.jar --selftest
-```
-
-Without any of these flags the game opens the **title menu**. Passing
-`--host`, `--connect`, `--ui` or `--screenshot` skips the menu (used by
-tests and automation).
-
-| Option          | Effect                                                   |
-|-----------------|----------------------------------------------------------|
-| `--seed N`      | Prefill the seed field / generate from a specific seed   |
-| `--rd N`        | Render distance in chunks (default 6; lower it if slow)  |
-| `--fresh`       | Ignore the existing save and start a new world           |
-| `--time 0..1`   | Start at a specific time of day (0.30 = morning)         |
-| `--host`        | Start hosting immediately (Open to LAN, default port)    |
-| `--connect IP`  | Join a hosted game (`IP:PORT` supported)                 |
-| `--name X`      | Your player name in multiplayer                          |
-| `--port P`      | Host port (default 25565)                                |
-| `--scene`       | Build the visual test scene (every block, lighting cases, water pool) east of spawn |
-| `--selftest`    | Run the full engine self-test suite (800+ checks) and exit    |
-
-## Chat commands
-
-`/help` `/time day|night|<0-1>` `/give <block> [count]` `/tp x y z`
-`/seed` `/creative` `/clear`
-
-Try `/give redstone wire` — wait, block names are exact: `/give wire`,
-`/give lever`, `/give lamp` all work (name contains match).
-
-## Crafting recipes
-
-2x2 (inventory, `E`):
-
-| Input                          | Output            |
-|--------------------------------|-------------------|
-| 1 oak log                      | 4 oak planks      |
-| coal ore + planks (vertical)   | 4 torches         |
-| sand + coal ore (vertical)     | 2 glass           |
-| 4 planks (2x2)                 | crafting table    |
-| 4 stone (2x2)                  | 4 stone bricks    |
-| 2 stone (vertical)             | 2 bricks          |
-| 4 torches (2x2)                | glowstone         |
-| 4 cobblestone (2x2)            | 4 stone           |
-
-3x3 (crafting table, right-click it):
-
-| Input                                        | Output          |
-|----------------------------------------------|-----------------|
-| 8 cobblestone ring + coal ore center         | 3 levers        |
-| 8 stone bricks ring + glowstone center       | 2 redstone lamps|
-| 8 sand ring + coal ore center                | 8 glass         |
-| 8 dirt ring + water center                   | 8 grass blocks  |
-
-Redstone in 60 seconds: place a **lever** on the ground, run **wire** from
-it (needs solid ground below), put a **lamp** at the end. Right-click the
-lever — wire lights up red and the lamp glows (strength 15, -1 per wire
-step, so max 15 wire steps). Break/replace anything and the network
-recomputes in a single pass — no update loops.
-
-## Building from source
-
-Option A — no Maven needed, only a JDK 17+:
-
-```bat
-build.bat        rem Windows
-./build.sh       rem Linux / macOS
+```text
+mineclone/
+├── README.md            this file
+├── LICENSE              MIT
+├── pom.xml              optional Maven build (fat jar via mvn package)
+├── build.sh / build.bat one-command builds — need only a JDK
+├── run.sh / run.bat     launchers (JVM flags pre-tuned)
+├── docs/
+│   ├── ARCHITECTURE.md  spec-to-code map + documented deviations
+│   ├── WORLDGEN.md      the world-generation spec (generator v8)
+│   ├── logo.png         the ATLASCRAFT wordmark
+│   └── screenshots/     title, biomes and UI captures
+├── libs/                LWJGL 3.4.3 + JOML 1.10.8 jars (Win/Linux/macOS natives)
+├── scripts/             helper tooling (render-orientation verifier)
+└── src/main/
+    ├── java/com/mineclone/    the engine — 105 Java files
+    │   ├── Main / Game        entry point, frame loop, menus, HUD, screens
+    │   ├── world/             chunks, gen v8, light engine, save v3, physics
+    │   ├── render/            atlas, greedy mesher, sky, mobs, UI
+    │   ├── entity/            mobs with A*, boats, minecarts, projectiles
+    │   ├── inventory/         items, stacks, crafting + recipes
+    │   ├── net/               LAN server/client, packets, interpolation
+    │   ├── audio/             synthesized SFX + the two OST tracks
+    │   ├── minigame/          MineOS and its apps
+    │   ├── data/              recipes, loot, tags, advancements (JSON rules)
+    │   └── qa/                the selftest suites (1000+ checks)
+    └── resources/             bundled music, sprites, skins and data rules
 ```
 
-Option B — with Maven (downloads LWJGL from Maven Central automatically):
-
-```bash
-mvn package       # produces target/AtlasCraft.jar (shaded fat jar)
-```
-
-## Project structure
-
-```
-src/main/java/com/mineclone/
-├── Main.java              entry point, window, frame loop, selftest
-├── Game.java              game state, menus, HUD, screens, networking glue
-├── Config.java            all tunable constants
-├── Options.java           user settings persisted to options.txt
-├── entity/
-│   ├── Entity.java        base physics (AABB sweep, gravity, water, rays)
-│   ├── ItemEntity.java    dropped items with magnet pickup
-│   ├── Mob.java           pig/sheep/zombie AI state machines + A* follow
-│   └── RemotePlayer.java  interpolated ghosts of networked players
-├── inventory/
-│   ├── ItemStack.java     id + count stack
-│   ├── Inventory.java     36 slots, add/consume/merge rules
-│   └── Crafting.java      shaped recipe matcher (2x2 and 3x3)
-├── input/Input.java       keyboard, mouse, typed characters
-├── net/
-│   ├── Packet.java        packet ids + stream codecs
-│   ├── Server.java        LAN host: authoritative world + clients
-│   ├── RemoteClient.java  per-client connection state
-│   └── NetClient.java     client endpoint + interpolation hooks
-├── render/
-│   ├── Shader.java        GL program wrapper
-│   ├── TextureAtlas.java  procedurally painted 8x8 tile atlas
-│   ├── WorldRenderer.java chunk VAOs, greedy-quad shader, fog, outline
-│   ├── SkyRenderer.java   sun/moon/stars sky dome
-│   ├── EntityRenderer.java colored-box mob/item renderer
-│   └── UiRenderer.java    2D text/quads/icons for HUD + menus
-├── util/
-│   ├── Noise.java         seeded value/Perlin noise
-│   └── Events.java        synchronous event bus
-└── world/
-    ├── Block.java         block registry (physics, light, shapes, drops)
-    ├── Chunk.java         block/light arrays + GREEDY mesher
-    ├── World.java         chunk map, streaming, ticks, redstone, rays
-    ├── Coords.java        floor div/mod conversion API (ChunkPos records)
-    ├── LightEngine.java   sky + block light flood fill
-    ├── WorldGen.java      terrain, biomes, caves, ores, trees, ruins
-    ├── AStar.java         bounded A* pathfinding over the voxel grid
-    ├── RegionFile.java    32x32-chunk region files, CRC32, atomic writes
-    └── SaveManager.java   v3 save format + legacy import
-```
-
-`docs/ARCHITECTURE.md` maps every reference-spec section to the code and
-records the deliberate deviations (flat byte storage instead of palettes,
-synchronous relight, gzip instead of Zstd, and so on).
-
-## Self-tests
+## Verification
 
 ```bash
 java -jar AtlasCraft.jar --selftest
 ```
 
-23 headless checks: coordinate conversions, deterministic generation,
-greedy-mesh reduction, A* around walls, falling blocks, bounded water,
-redstone cycles, events, recipes (2x2 + 3x3), region files (negative
-coordinates + corruption), v3 save round-trip, options clamping, physics,
-lighting and a full server/client loopback.
+The headless selftest suite runs **1000+ checks** covering coordinate conversions,
+deterministic generation (chunk-order, diamond/envelope and biome-restriction
+regressions), greedy-mesh reduction, A* around walls, falling blocks, bounded
+fluids, redstone cycles, events, recipes, region files with negative coordinates
+and corruption, save round-trips, options clamping, physics, lighting, the MineOS
+apps and a full server/client loopback. Every release also passes scripted smoke
+tests and screenshot pixel verification before the JAR is stamped.
+
+## Developer
+
+Crafted by **SersegMD** (Mohamed Djihad Serseg) — directed by a human, built by AI.
+
+<p align="center">
+  <a href="https://sersegmd.space"><img src="https://img.shields.io/badge/Website-sersegmd.space-0969da?logo=about.me&logoColor=white" alt="Website"></a>
+  <a href="https://x.com/sersegmd"><img src="https://img.shields.io/badge/X-%40sersegmd-000000?logo=x&logoColor=white" alt="X"></a>
+  <a href="https://linkedin.com/in/mohamed-djihad-serseg-a42a5b42a"><img src="https://img.shields.io/badge/LinkedIn-Mohamed%20Serseg-0A66C2?logo=linkedin&logoColor=white" alt="LinkedIn"></a>
+  <a href="https://github.com/sersegmd"><img src="https://img.shields.io/badge/GitHub-sersegmd-181717?logo=github&logoColor=white" alt="GitHub"></a>
+</p>
+
+## License
+
+AtlasCraft is released under the [MIT License](LICENSE) —
+Copyright © 2026 SersegMD (Mohamed Djihad Serseg).

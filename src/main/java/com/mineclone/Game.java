@@ -4,6 +4,8 @@ import com.mineclone.audio.SoundManager;
 import com.mineclone.data.VanillaData;
 import com.mineclone.render.McAssets;
 import com.mineclone.render.McUi;
+import com.mineclone.render.PanoramaRenderer;
+import com.mineclone.render.PanoramaStore;
 import com.mineclone.render.SpriteTexture;
 import com.mineclone.render.Tooltips;
 import com.mineclone.minigame.MineOS;
@@ -413,6 +415,19 @@ public final class Game {
      *  x ~200 chunks = ~36 MB - the deterministic same-seed reset is
      *  cheaper in memory and just as fast, so this flag is enough). */
     private boolean panoLoaded = false;
+    /** BAKED PANORAMA: once the six golden-hour faces are cached on disk,
+     *  every future launch loads them onto a cube map and the menu needs no
+     *  world at all - no chunk streaming, no world reset (user request:
+     *  "use a pre-generated scene like a video, don't generate a new world
+     *  every launch"). 0 = no texture yet. */
+    private int panoCubeTex = 0;
+    private boolean panoBaked = false;       // cached panorama ready to draw
+    private boolean panoBakePending = false; // live path: bake once streamed
+    private int panoBakeGrace = 0;           // frames before bake eligibility
+    private PanoramaRenderer panoramaRenderer;
+    /** Day fraction the panorama is baked at: sun low enough for the warm
+     *  horizon band, high enough to keep the world bright and readable. */
+    private static final float PANO_DAY_T = 0.462f;
     private double panoEyeY = 80;
     private final double[] panoCenter = {0.5, 80, 0.5};
     private String splash = "";
@@ -4074,8 +4089,13 @@ public final class Game {
         os.minecraft().sfx = os.sfx;
         os.minecraft().pl.sfx = os.sfx;
         os.clock = () -> {
-            double t = (dayTime / Config.DAY_LENGTH + Config.DAY_START) % 1.0;
-            int mins = (int) (t * 24.0 * 60.0);
+            // One time convention everywhere (matches skyBrightness + the F3
+            // clock): dayTime already carries DAY_START, so the phase is
+            // dayTime/DAY_LENGTH and 06:00 falls at phase 0 (sunrise).
+            double t = (dayTime / Config.DAY_LENGTH) % 1.0;
+            if (t < 0) t += 1.0;
+            double hours24 = (t * 24.0 + 6.0) % 24.0;
+            int mins = (int) (hours24 * 60.0);
             return String.format("%02d:%02d", (mins / 60) % 24, mins % 60);
         };
         os.shutdownRequested = false;
@@ -4876,7 +4896,7 @@ public final class Game {
                     case "day" -> dayTime = 0.30f * Config.DAY_LENGTH;
                     case "noon" -> dayTime = 0.25f * Config.DAY_LENGTH;
                     case "night" -> dayTime = 0.80f * Config.DAY_LENGTH;
-                    case "midnight" -> dayTime = 0.50f * Config.DAY_LENGTH;
+                    case "midnight" -> dayTime = 0.75f * Config.DAY_LENGTH;
                     default -> {
                         try {
                             double v = Double.parseDouble(parts[1]);
@@ -5327,6 +5347,13 @@ public final class Game {
         boolean menuMode = mode == Mode.TITLE || mode == Mode.WORLDS || mode == Mode.CREATE
                 || mode == Mode.MULTIPLAYER || mode == Mode.OPTIONS || mode == Mode.KEYS;
         if (menuMode && server == null && client == null) {
+            // Title-menu panorama: with the baked cube map cached there is
+            // NOTHING to stream or tick - the menu is a single textured quad
+            // rotating like a video (the bake happens once, on first use).
+            if (panoBaked && panoCubeTex != 0) {
+                panoYaw += dt * 0.05f;   // one lap in ~2 minutes
+                return;
+            }
             // Title-menu panorama: the READY-MADE fixed-seed scene renders
             // behind the menu with a slowly rotating camera, exactly like
             // the classic main menu. The world is instanced at most once
@@ -5477,7 +5504,7 @@ public final class Game {
 
         // ---- R3-A: publish the day phase + player focus, then drain the
         //      pending spawns (mobs/boats/drops queued by MobSpawns) --------
-        MobSpawns.dayPhase = (dayTime / Config.DAY_LENGTH + Config.DAY_START) % 1.0;
+        MobSpawns.dayPhase = (dayTime / Config.DAY_LENGTH) % 1.0;
         MobSpawns.focusX = player.x;
         MobSpawns.focusY = player.y;
         MobSpawns.focusZ = player.z;
@@ -5878,6 +5905,9 @@ public final class Game {
      */
     private void setupPanorama() {
         panoReady = true;
+        if (panoBaked && panoCubeTex != 0) {
+            return;   // cached cube map: no world involvement at the menu
+        }
         if (worldActive) {
             // live world backdrop: orbit its spawn - the chunks are already
             // in memory, nothing to generate
@@ -5886,6 +5916,31 @@ public final class Game {
             panoCenter[2] = spawnPoint[2];
             panoEyeY = spawnPoint[1] + 2.5;
             return;
+        }
+        // BAKED-PANORAMA FAST PATH: load the on-disk cube map if it exists,
+        // else the bake SHIPPED INSIDE THE JAR for this exact seed + generator
+        // version - zero world generation even on the very first launch
+        // (user request: the menu plays a prepared scene, never a world).
+        if (panoCubeTex == 0 && !panoBaked) {
+            if (PanoramaStore.cacheValid(PANO_SEED, WorldGen.GENERATOR_VERSION)) {
+                panoCubeTex = PanoramaStore.loadCubemap(PANO_SEED, WorldGen.GENERATOR_VERSION);
+                if (panoCubeTex != 0) {
+                    panoBaked = true;
+                    System.out.println("[panorama] loaded cached bake from "
+                            + PanoramaStore.DIR + " (no world generation this launch)");
+                    return;
+                }
+            }
+            if (PanoramaStore.bundledAvailable(WorldGen.GENERATOR_VERSION, PANO_SEED)) {
+                panoCubeTex = PanoramaStore.loadBundledCubemap(
+                        WorldGen.GENERATOR_VERSION, PANO_SEED);
+                if (panoCubeTex != 0) {
+                    panoBaked = true;
+                    System.out.println("[panorama] loaded the panorama shipped in the jar "
+                            + "(no world generation, not even on first launch)");
+                    return;
+                }
+            }
         }
         // Fixed panorama scene: instance it once per JVM; a later quit-to-
         // title re-instances it with the SAME seed (deterministic - the
@@ -5897,9 +5952,14 @@ public final class Game {
             world.reset(PANO_SEED, null);               // clears chunks + edits, cheap
             panoLoaded = true;
             pickPanoramaViewpoint();
-            // the menu backdrop is always morning-bright (vanilla look) and
-            // the next startNewWorld()/load overwrites it anyway
-            dayTime = Config.DAY_START * Config.DAY_LENGTH;
+            // first launch with no cache: stream in, then bake the six faces
+            // to disk so every later launch skips this world entirely
+            panoBakePending = !PanoramaStore.cacheValid(PANO_SEED,
+                    WorldGen.GENERATOR_VERSION);
+            panoBakeGrace = 0;
+            // golden-hour bake lighting (warm horizon band, world bright);
+            // the next startNewWorld()/load overwrites dayTime anyway
+            dayTime = PANO_DAY_T * Config.DAY_LENGTH;
         }
     }
 
@@ -5987,7 +6047,15 @@ public final class Game {
         // render thread was the stutter during chunk streaming). The main
         // thread only submits jobs and uploads finished meshes to the GPU.
         world.submitLighting(pcx, pcz, rdChunks + 2, Config.LIGHT_BUDGET_PER_FRAME);
-        world.submitRemesh(pcx, pcz, rdChunks, Config.MESH_BUDGET_PER_FRAME);
+        // Remesh radius must cover every LOADED chunk. The load radius is
+        // rd + GEN_MARGIN and submitMissing's circle carries a r²+r slack, so
+        // the outermost slack cells sit up to one chunk past the strict
+        // circle used here - hence the extra +1. With the old rd-only radius
+        // the outer margin ring stayed dirty forever: the queue never
+        // drained, and the menu panorama bake (which waits for
+        // dirtyMeshCount()==0) never fired.
+        world.submitRemesh(pcx, pcz, rdChunks + Config.GEN_MARGIN + 1,
+                Config.MESH_BUDGET_PER_FRAME);
         world.applyMeshed(Config.MESH_BUDGET_PER_FRAME);
         for (Chunk c : world.unloadFar(pcx, pcz, rdChunks + 3)) {
             worldRenderer.deleteMesh(World.key(c.cx, c.cz));
@@ -6869,6 +6937,13 @@ public final class Game {
 
     /** Draws the slowly rotating world panorama behind the menus. */
     private void renderPanorama(int fbw, int fbh) {
+        // baked cube map: one fullscreen quad, no world render at all
+        if (panoBaked && panoCubeTex != 0) {
+            if (panoramaRenderer == null) panoramaRenderer = new PanoramaRenderer();
+            panoramaRenderer.render(panoCubeTex, panoYaw, -0.14f,
+                    (float) Math.toRadians(Options.get().fovDeg()), fbw, fbh);
+            return;
+        }
         computeSkyState();
         GL11.glClearColor(fogR, fogG, fogB, 1.0f);
         GL11.glClear(GL11.GL_COLOR_BUFFER_BIT | GL11.GL_DEPTH_BUFFER_BIT);
@@ -6887,6 +6962,92 @@ public final class Game {
 
         skyRenderer.render(invPV, (float) panoCenter[0], (float) panoEyeY,
                 (float) panoCenter[2], sunX, sunY, sunZ,
+                zenR, zenG, zenB, horR, horG, horB, fogR, fogG, fogB, night);
+        worldRenderer.bindAtlasTexture(atlas.textureId());
+        worldRenderer.render(world, frustum, pv,
+                panoCenter[0], panoEyeY, panoCenter[2],
+                skyBright, fogR, fogG, fogB, fogStart, fogEnd, panoRd());
+
+        // live path: once the panorama area has mostly streamed in, bake the
+        // six cube faces at golden hour and cache them - every later launch
+        // loads the cache and never generates a world again
+        if (panoBakePending && worldRenderer != null) {
+            panoBakeGrace++;
+            if (panoBakeGrace > 240 && world.pendingCount() == 0
+                    && world.dirtyMeshCount() == 0) {
+                bakePanorama(fbw, fbh);
+            }
+        }
+    }
+
+    /** Cubemap face look directions (+X,-X,+Y,-Y,+Z,-Z) and the matching
+     *  "up" vectors required by the GL cube-face orientation table. */
+    private static final float[][] PANO_FACE_DIR = {
+            {1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+    private static final float[][] PANO_FACE_UP = {
+            {0, -1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}, {0, -1, 0}, {0, -1, 0}};
+
+    /** Renders the six 90-degree cube faces of the current panorama scene
+     *  (golden-hour lighting) into RGB buffers and caches them on disk.
+     *  After a successful bake the menu switches to the texture forever. */
+    private void bakePanorama(int fbw, int fbh) {
+        panoBakePending = false;
+        int size = Math.max(128, Math.min(512, Math.min(fbw, fbh))) & ~1;
+        float prevDay = (float) dayTime;
+        dayTime = PANO_DAY_T * Config.DAY_LENGTH;
+        computeSkyState();   // golden-hour sun + colors for the bake
+        int[] vp = new int[4];
+        GL11.glGetIntegerv(GL11.GL_VIEWPORT, vp);
+        byte[][] faces = new byte[6][size * size * 3];
+        boolean ok = true;
+        try {
+            for (int face = 0; face < 6 && ok; face++) {
+                bakeFace(face, size);
+                java.nio.ByteBuffer px = org.lwjgl.BufferUtils
+                        .createByteBuffer(size * size * 3);
+                GL11.glReadPixels(0, 0, size, size, GL11.GL_RGB,
+                        GL11.GL_UNSIGNED_BYTE, px);
+                px.get(faces[face]);
+            }
+        } catch (Throwable t) {
+            System.out.println("[panorama] bake failed: " + t);
+            ok = false;
+        } finally {
+            GL11.glViewport(vp[0], vp[1], vp[2], vp[3]);
+            dayTime = prevDay;
+            computeSkyState();
+        }
+        if (ok && PanoramaStore.saveFaces(PANO_SEED, WorldGen.GENERATOR_VERSION,
+                faces, size)) {
+            panoCubeTex = PanoramaStore.loadCubemap(PANO_SEED,
+                    WorldGen.GENERATOR_VERSION);
+            panoBaked = panoCubeTex != 0;
+            System.out.println("[panorama] baked 6 faces (" + size + "px) cached - "
+                    + "future launches load the cache with zero world generation");
+        }
+    }
+
+    /** Renders one cube face (0..5) into the current framebuffer at the
+     *  given size: 90-degree FOV perspective, the GL face orientation table
+     *  applied via lookAt, golden-hour sky + world drawn with the same
+     *  renderers the live menu uses. */
+    private void bakeFace(int face, int size) {
+        GL11.glViewport(0, 0, size, size);
+        proj.setPerspective((float) Math.toRadians(90.0), 1.0f,
+                Config.Z_NEAR, Config.Z_FAR);
+        float ex = (float) panoCenter[0], ey = (float) panoEyeY,
+                ez = (float) panoCenter[2];
+        float[] d = PANO_FACE_DIR[face], up = PANO_FACE_UP[face];
+        view.identity().lookAt(ex, ey, ez, ex + d[0], ey + d[1], ez + d[2],
+                up[0], up[1], up[2]);
+        proj.mul(view, pv);
+        pv.invert(invPV);
+        frustum.set(pv);
+        GL11.glClearColor(fogR, fogG, fogB, 1.0f);
+        GL11.glClear(GL11.GL_COLOR_BUFFER_BIT | GL11.GL_DEPTH_BUFFER_BIT);
+        GL11.glEnable(GL11.GL_DEPTH_TEST);
+        GL11.glDepthFunc(GL11.GL_LEQUAL);
+        skyRenderer.render(invPV, ex, ey, ez, sunX, sunY, sunZ,
                 zenR, zenG, zenB, horR, horG, horB, fogR, fogG, fogB, night);
         worldRenderer.bindAtlasTexture(atlas.textureId());
         worldRenderer.render(world, frustum, pv,
@@ -7049,6 +7210,10 @@ public final class Game {
     private void drawMob(double x, double y, double z, float yaw, Mob.Type type, Mob m,
                          float bright, float flash, float swing, float amt) {
         if (System.getenv("MOB_DEBUG") != null) { bright = 1f; flash = 0f; amt = 0.4f; }
+        // head-look pose threaded into the legacy fallback heads (sheet
+        // renderers read m.headYaw/m.headPitch themselves)
+        float headY = m != null ? m.headYaw : 0f;
+        float headP = m != null ? m.headPitch : 0f;
         // babies render at just over half size, scaled around their feet
         float sc = m != null && m.baby ? 0.55f : 1f;
         Matrix4f pvm = sc == 1f ? pv
@@ -7084,9 +7249,11 @@ public final class Game {
             // body + head (painted face) + snout plate with nostrils
             mobRenderer.drawBox(pvm, x, y, z, yaw, 0, 0.55f, 0.05f, 0.7, 0.6, 0.9,
                     all(TextureAtlas.T_MOB_PIG_BODY), bright, flash);
-            mobRenderer.drawBox(pvm, x, y, z, yaw, 0, 0.62f, -0.55f, 0.5, 0.5, 0.45,
+            mobRenderer.drawHeadBox(pvm, x, y, z, yaw, 0, 0.58f, -0.45f,
+                    0, 0.04f, -0.10f, 0.5, 0.5, 0.45, headY, headP,
                     face(TextureAtlas.T_MOB_PIG_HEAD, TextureAtlas.T_MOB_PIG_FACE), bright, flash);
-            mobRenderer.drawBox(pvm, x, y, z, yaw, 0, 0.54f, -0.8f, 0.25, 0.16, 0.1,
+            mobRenderer.drawHeadBox(pvm, x, y, z, yaw, 0, 0.58f, -0.45f,
+                    0, -0.04f, -0.35f, 0.25, 0.16, 0.1, headY, headP,
                     face(TextureAtlas.T_MOB_PIG_BODY, TextureAtlas.T_MOB_PIG_SNOUT), bright, flash);
             // four trotters (diagonal pairs swing opposite)
             float sw = (float) Math.sin(swing) * 0.7f * amt;
@@ -7105,7 +7272,8 @@ public final class Game {
             // woolly body, wool cap head with the tan painted face
             mobRenderer.drawBox(pvm, x, y, z, yaw, 0, 0.62f, 0.10f, 0.7, 0.65, 0.85,
                     all(TextureAtlas.T_MOB_SHEEP_WOOL), bright, flash);
-            mobRenderer.drawBox(pvm, x, y, z, yaw, 0, 0.92f, -0.55f, 0.42, 0.42, 0.4,
+            mobRenderer.drawHeadBox(pvm, x, y, z, yaw, 0, 0.86f, -0.46f,
+                    0, 0.06f, -0.09f, 0.42, 0.42, 0.4, headY, headP,
                     face(TextureAtlas.T_MOB_SHEEP_WOOL, TextureAtlas.T_MOB_SHEEP_FACE), bright, flash);
             // four taller legs with wool cuffs + hooves
             float sw = (float) Math.sin(swing) * 0.75f * amt;
@@ -7134,7 +7302,8 @@ public final class Game {
             // tall body + head with the iconic painted face
             mobRenderer.drawBox(pvm, x, y, z, yaw, 0, 0.80f, 0, 0.46, 0.76, 0.30,
                     all(TextureAtlas.T_MOB_CREEPER), bright, flash);
-            mobRenderer.drawBox(pvm, x, y, z, yaw, 0, 1.42f, 0, 0.5, 0.5, 0.5,
+            mobRenderer.drawHeadBox(pvm, x, y, z, yaw, 0, 1.17f, 0,
+                    0, 0.25f, 0, 0.5, 0.5, 0.5, headY, headP,
                     face(TextureAtlas.T_MOB_CREEPER, TextureAtlas.T_MOB_CREEPER_FACE), bright, flash);
         } else if (type == Mob.Type.COW) {
             if (mobRenderer.drawCow(pvm, m, x, y, z, yaw, bright, flash, swing, amt)) {
@@ -7146,7 +7315,8 @@ public final class Game {
             // white back patch (solid color accent, like the classic hide)
             entityRenderer.drawBox(pvm, x, y, z, yaw, 0, 1.05f, 0.2f, 0.5, 0.06, 0.6,
                     0.88f, 0.86f, 0.82f, bright, flash);
-            mobRenderer.drawBox(pvm, x, y, z, yaw, 0, 1.02f, -0.62f, 0.45, 0.42, 0.4,
+            mobRenderer.drawHeadBox(pvm, x, y, z, yaw, 0, 0.94f, -0.52f,
+                    0, 0.08f, -0.10f, 0.45, 0.42, 0.4, headY, headP,
                     face(TextureAtlas.T_MOB_COW_HEAD, TextureAtlas.T_MOB_COW_FACE), bright, flash);
             float sw = (float) Math.sin(swing) * 0.7f * amt;
             mobRenderer.drawLimb(pvm, x, y, z, yaw, -0.22f, 0.42f, 0.32f,
@@ -7168,11 +7338,13 @@ public final class Game {
                     all(TextureAtlas.T_MOB_CHICK_WING), bright, flash);
             mobRenderer.drawBox(pvm, x, y, z, yaw, 0.23f, 0.44f, 0.02f, 0.07, 0.30, 0.40,
                     all(TextureAtlas.T_MOB_CHICK_WING), bright, flash);
-            mobRenderer.drawBox(pvm, x, y, z, yaw, 0, 0.66f, -0.24f, 0.24, 0.32, 0.24,
+            mobRenderer.drawHeadBox(pvm, x, y, z, yaw, 0, 0.56f, -0.16f,
+                    0, 0.10f, -0.08f, 0.24, 0.32, 0.24, headY, headP,
                     face(TextureAtlas.T_MOB_CHICK_BODY, TextureAtlas.T_MOB_CHICK_FACE), bright, flash);
             entityRenderer.drawBox(pvm, x, y, z, yaw, 0, 0.84f, -0.24f, 0.1, 0.1, 0.18,
                     0.85f, 0.15f, 0.12f, bright, flash);   // red comb
-            mobRenderer.drawBox(pvm, x, y, z, yaw, 0, 0.60f, -0.42f, 0.12, 0.1, 0.14,
+            mobRenderer.drawHeadBox(pvm, x, y, z, yaw, 0, 0.56f, -0.16f,
+                    0, 0.04f, -0.26f, 0.12, 0.1, 0.14, headY, headP,
                     all(TextureAtlas.T_MOB_CHICK_BEAK), bright, flash);
             float sw = (float) Math.sin(swing) * 0.6f * amt;
             mobRenderer.drawLimb(pvm, x, y, z, yaw, -0.09f, 0.22f, 0.02f,
@@ -7197,7 +7369,8 @@ public final class Game {
                     0.11, 0.5, 0.11, 1.35f + armSw, all(TextureAtlas.T_MOB_BONE), bright, flash);
             mobRenderer.drawLimb(pvm, x, y, z, yaw, 0.27f, 1.42f, -0.06f,
                     0.11, 0.5, 0.11, 1.55f - armSw, all(TextureAtlas.T_MOB_BONE), bright, flash);
-            mobRenderer.drawBox(pvm, x, y, z, yaw, 0, 1.62f, 0, 0.46, 0.46, 0.46,
+            mobRenderer.drawHeadBox(pvm, x, y, z, yaw, 0, 1.40f, 0,
+                    0, 0.22f, 0, 0.46, 0.46, 0.46, headY, headP,
                     face(TextureAtlas.T_MOB_SKULL_HEAD, TextureAtlas.T_MOB_SKULL_FACE), bright, flash);
         } else if (type == Mob.Type.SPIDER) {
             if (mobRenderer.drawSpider(pvm, m, x, y, z, yaw, bright, flash, swing, amt)) {
@@ -7206,7 +7379,8 @@ public final class Game {
             // furry abdomen + head with glowing painted red eyes
             mobRenderer.drawBox(pvm, x, y, z, yaw, 0, 0.5f, 0.32f, 0.8, 0.55, 0.7,
                     all(TextureAtlas.T_MOB_SPIDER_FUR), bright, flash);
-            mobRenderer.drawBox(pvm, x, y, z, yaw, 0, 0.52f, -0.35f, 0.5, 0.48, 0.42,
+            mobRenderer.drawHeadBox(pvm, x, y, z, yaw, 0, 0.52f, -0.14f,
+                    0, 0, -0.21f, 0.5, 0.48, 0.42, headY, headP,
                     face(TextureAtlas.T_MOB_SPIDER_HEAD, TextureAtlas.T_MOB_SPIDER_FACE), bright, flash);
             // eight legs, alternating stride
             float sw = (float) Math.sin(swing) * 0.55f * amt;
@@ -7225,9 +7399,11 @@ public final class Game {
             // grey fur body + head, dark muzzle, tail and paws
             mobRenderer.drawBox(pvm, x, y, z, yaw, 0, 0.5f, 0.08f, 0.45, 0.42, 0.75,
                     all(TextureAtlas.T_MOB_WOLF_FUR), bright, flash);
-            mobRenderer.drawBox(pvm, x, y, z, yaw, 0, 0.62f, -0.5f, 0.4, 0.38, 0.38,
+            mobRenderer.drawHeadBox(pvm, x, y, z, yaw, 0, 0.54f, -0.32f,
+                    0, 0.08f, -0.18f, 0.4, 0.38, 0.38, headY, headP,
                     face(TextureAtlas.T_MOB_WOLF_FUR, TextureAtlas.T_MOB_WOLF_FACE), bright, flash);
-            mobRenderer.drawBox(pvm, x, y, z, yaw, 0, 0.54f, -0.82f, 0.2, 0.18, 0.25,
+            mobRenderer.drawHeadBox(pvm, x, y, z, yaw, 0, 0.54f, -0.32f,
+                    0, 0.0f, -0.50f, 0.2, 0.18, 0.25, headY, headP,
                     all(TextureAtlas.T_MOB_WOLF_DARK), bright, flash);
             // tail
             mobRenderer.drawBox(pvm, x, y, z, yaw, 0, 0.6f, 0.55f, 0.13, 0.13, 0.3,
@@ -7254,9 +7430,11 @@ public final class Game {
                     all(TextureAtlas.T_MOB_VILLAGER_ROBE), bright, flash);
             mobRenderer.drawBox(pvm, x, y, z, yaw, 0, 1.28f, -0.22f, 0.5, 0.18, 0.18,
                     all(TextureAtlas.T_MOB_VILLAGER_ROBE), bright, flash);
-            mobRenderer.drawBox(pvm, x, y, z, yaw, 0, 1.72f, 0, 0.5, 0.5, 0.5,
+            mobRenderer.drawHeadBox(pvm, x, y, z, yaw, 0, 1.47f, 0,
+                    0, 0.25f, 0, 0.5, 0.5, 0.5, headY, headP,
                     face(TextureAtlas.T_MOB_VILLAGER_SKIN, TextureAtlas.T_MOB_VILLAGER_FACE), bright, flash);
-            mobRenderer.drawBox(pvm, x, y, z, yaw, 0, 1.64f, -0.28f, 0.1, 0.18, 0.1,
+            mobRenderer.drawHeadBox(pvm, x, y, z, yaw, 0, 1.47f, 0,
+                    0, 0.17f, -0.28f, 0.1, 0.18, 0.1, headY, headP,
                     all(TextureAtlas.T_MOB_VILLAGER_SKIN), bright, flash);  // nose
         } else if (m != null && Mob.isR3(type)) {
             // R3-A appended mobs: real vanilla entity sheets, drawn by MobRenderer
@@ -7280,7 +7458,8 @@ public final class Game {
                     0.16, 0.5, 0.16, 1.45f + armSw, all(TextureAtlas.T_MOB_ZOMBIE_ARM), bright, flash);
             mobRenderer.drawLimb(pvm, x, y, z, yaw, 0.34f, 1.45f, -0.05f,
                     0.16, 0.5, 0.16, 1.45f - armSw, all(TextureAtlas.T_MOB_ZOMBIE_ARM), bright, flash);
-            mobRenderer.drawBox(pvm, x, y, z, yaw, 0, 1.75f, 0, 0.5, 0.5, 0.5,
+            mobRenderer.drawHeadBox(pvm, x, y, z, yaw, 0, 1.50f, 0,
+                    0, 0.25f, 0, 0.5, 0.5, 0.5, headY, headP,
                     face(TextureAtlas.T_MOB_ZOMBIE_HEAD, TextureAtlas.T_MOB_ZOMBIE_FACE), bright, flash);
         }
         entityRenderer.setRoll(0f);
@@ -10632,7 +10811,7 @@ public final class Game {
 
         // footer strings (classic layout, vanilla white + shadow)
         ui.textShadowed(2, h - 13, "AtlasCraft " + VERSION_LABEL, 1.0f, 1, 1, 1, 1);
-        String right = "Copyright AtlasCraft Team. Do not distribute!";
+        String right = "Copyright SersegMD. Do not distribute!";
         ui.textShadowed(w - ui.textWidth(right, 1.0f) - 2, h - 13, right,
                 1.0f, 1, 1, 1, 1);
         ui.flush();

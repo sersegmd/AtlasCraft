@@ -257,6 +257,13 @@ public final class QaAgentA {
         int n = 0;
         check("panorama seed constant is non-zero", Game.PANO_SEED != 0);
         n++;
+        // release ships its own pre-baked panorama for this exact seed +
+        // generator version: even the FIRST launch must be able to show the
+        // menu scene without generating any world (user request)
+        check("bundled panorama is shipped for the current generator version",
+                com.mineclone.render.PanoramaStore.bundledAvailable(
+                        WorldGen.GENERATOR_VERSION, Game.PANO_SEED));
+        n++;
         WorldGen g1 = new WorldGen(Game.PANO_SEED, WorldGen.TYPE_DEFAULT);
         int[] c1 = Game.pickPanoramaColumn(g1);
         check("panorama scan finds a scenic column for PANO_SEED", c1 != null);

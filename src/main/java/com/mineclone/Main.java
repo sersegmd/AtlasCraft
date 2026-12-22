@@ -266,7 +266,14 @@ public final class Main {
 
             boolean loaded = !fresh && connectArg == null && game.tryLoadSave();
             if (!loaded) {
-                game.spawnPlayer();
+                if (uiArg != null && uiArg.equals("title") && fresh) {
+                    // pure title screen: no world instanced at all - exercises
+                    // the real first-launch menu path (panorama bake from
+                    // scratch, no gameplay) for QA screenshots
+                    game.startAtTitle();
+                } else {
+                    game.spawnPlayer();
+                }
             }
             if (timeArg != null) {
                 game.forceDayTime(timeArg);
@@ -1316,6 +1323,7 @@ public final class Main {
                     selfFails++;
                 }
             }
+            if (com.mineclone.qa.WorldGenSpecTests.runAll(new StringBuilder())) { selfPasses++; } else { selfFails++; failures++; }   // v8 worldgen spec suite
         } catch (AssertionError e) {
             System.err.println("[FAIL] " + e.getMessage());
             failures++;

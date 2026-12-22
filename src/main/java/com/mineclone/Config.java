@@ -10,7 +10,7 @@ public final class Config {
     // ---- Window -------------------------------------------------------------
     public static final String TITLE      = "AtlasCraft";
     /** Game version, shown by diagnostics and the window/title screen. */
-    public static final String VERSION    = "alpha 0.2.7";
+    public static final String VERSION    = "alpha 0.3.0";
     public static final int    WIN_W      = 1280;
     public static final int    WIN_H      = 720;
 
@@ -111,7 +111,7 @@ public final class Config {
     public static final double CAM_COLLISION_MARGIN = 0.25;
 
     // ---- Time of day --------------------------------------------------------
-    public static final float DAY_LENGTH = 600.0f; // seconds for a full day-night cycle
+    public static final float DAY_LENGTH = 1800.0f; // seconds for a full day-night cycle: 15 min day + 15 min night
     public static final float DAY_START  = 0.30f;  // start in the morning
 
     // ---- Lighting -----------------------------------------------------------

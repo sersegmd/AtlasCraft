@@ -391,11 +391,13 @@ public final class CharacterRenderer {
      * space. The caller must have called itemRenderer.begin() first.
      */
     private void drawHeldItem(Matrix4f anchor, int heldId, float bright, int tileOverride) {
-        int u = heldId & 0xFF;                     // UNSIGNED: item ids >= 128 wrap negative
-        if (heldId == -1 || u == 0) return;        // bare hand (-1) / air
-        // blocks keep their mini-cube model; items (ids >= Block.COUNT, which
-        // wrap negative in the signed byte) render as extruded sprites
-        boolean cube = u < Block.COUNT
+        if (heldId <= 0) return;                   // -1 bare hand / 0 air
+        // Registry-first classification (W1: item ids interleave with block
+        // ids above 222 - R3 items 315+ share ids with skull/sign blocks,
+        // and the old heldId & 0xFF byte-fold wrapped 315 -> 59). Items
+        // always render as sprites; only genuine cube blocks carry the cube.
+        boolean cube = com.mineclone.inventory.Items.def(heldId) == null
+                && Block.registered(heldId)
                 && Block.by(heldId).shape == Block.SHAPE_CUBE
                 && Block.by(heldId).texTop >= 0;   // food pseudo-blocks are sprites
         if (cube) {
@@ -408,21 +410,36 @@ public final class CharacterRenderer {
                     .rotateX(0.10f)
                     .scale(HELD_CUBE_SCALE * CharacterMesh.MODEL_SCALE);
             itemRenderer.drawCube(tmp, heldId, bright);
-        } else {
-            int tile = tileOverride >= 0 ? tileOverride
-                    : com.mineclone.inventory.Items.iconTile(heldId);
-            if (tile < 0) return;
-            // flat item: sprite plane yawed 45 degrees (its face reads from
-            // both the front and rear cameras), grip anchored at the fist,
-            // blade swept up and leaning toward the model front
+        } else if (heldId == com.mineclone.inventory.Items.SHIELD) {
+            // shield: hangs at the fist, flat face turned outward-back so a
+            // rear camera reads the real shield art, sized to the vanilla
+            // 12x20 face proportion (narrow x, tall y)
             tmp.set(anchor)
-                    .translate(0.12f, 0.06f, 0.10f)    // out past the arm's back-right
-                    .rotateY(0.785f)
-                    .rotateZ(0.45f)                    // steepen the art diagonal
-                    .rotateX(-0.12f)                   // tip leans forward (-Z)
+                    .translate(0.10f, 0.02f, 0.10f)    // just off the fist, body-side
+                    .rotateY(-0.20f)                   // slight inward turn
+                    .rotateX(0.10f)
+                    .scale(0.34f * 0.6f * CharacterMesh.MODEL_SCALE,
+                           0.34f * CharacterMesh.MODEL_SCALE,
+                           0.34f * CharacterMesh.MODEL_SCALE)
+                    .translate(-0.5f, -0.52f, 0f);     // grip at the upper rim
+            itemRenderer.drawHeld(tmp, heldId, bright);
+        } else {
+            // flat item: vanilla third-person carry - the sprite plane faces
+            // the player's right (+X, like the classic item layer), grip at
+            // the fist, blade stood upright by the art's own +45 degree
+            // diagonal and leaning a touch forward. The old 45-degree yaw
+            // (rotateY 0.785 + steep rotateZ) showed tools nearly edge-on
+            // from behind and let pickaxe heads sag down-right.
+            boolean bow = heldId == com.mineclone.inventory.Items.BOW;
+            tmp.set(anchor)
+                    .translate(0.02f, 0.10f, -0.06f)   // grip just above the fist
+                    .rotateY(bow ? 0.785f : 1.05f)     // bow stays across the arm
+                    .rotateZ(bow ? 0.45f : 0.62f)      // stand the blade upright
+                    .rotateX(-0.14f)                   // tip leans forward (-Z)
                     .scale(HELD_ITEM_SCALE * CharacterMesh.MODEL_SCALE)
-                    .translate(-0.5f, -0.28f, 0f);     // grip at the anchor
-            itemRenderer.drawSprite(tmp, tile, bright);
+                    .translate(-0.42f, -0.22f, 0f);    // grip point at the anchor
+            if (tileOverride >= 0) itemRenderer.drawSprite(tmp, tileOverride, bright);
+            else itemRenderer.drawHeld(tmp, heldId, bright);
         }
     }
 
@@ -510,14 +527,16 @@ public final class CharacterRenderer {
 
         // Bare hand and held BLOCKS show the arm; flat items (tools, bow,
         // food) render alone like the classic first-person "handheld" view.
-        // (ids >= Block.COUNT wrap negative in the signed byte - go unsigned;
-        // EXACTLY -1 = bare hand; items are never -1 because MAX_ID < 255)
-        int uHeld = heldId & 0xFF;
+        // Classification is registry-first with FULL ids (no signed-byte
+        // fold): item ids interleave with block ids above 222, so R3 items
+        // (trident 315...) must never fall back to Block.by on a masked id.
         boolean bareHand = heldId == -1;
-        boolean cubeHand = !bareHand && uHeld < Block.COUNT
-                     && Block.by(heldId).shape == Block.SHAPE_CUBE
-                     && Block.by(heldId).texTop >= 0;
-        boolean sprite = !cubeHand && !bareHand;
+        boolean cubeHand = !bareHand && heldId > 0
+                && com.mineclone.inventory.Items.def(heldId) == null
+                && Block.registered(heldId)
+                && Block.by(heldId).shape == Block.SHAPE_CUBE
+                && Block.by(heldId).texTop >= 0;
+        boolean sprite = !cubeHand && !bareHand && heldId > 0;
         if (!sprite) {
             model.identity()
                     .translate(0.75f + ox - f * 0.30f,
@@ -550,10 +569,71 @@ public final class CharacterRenderer {
             // flat item: classic handheld pose - the sprite stands upright in
             // the lower-right quadrant, front face angled toward the camera
             // (16 px art readable, never a mirrored blob), blade swept up and
-            // leaning forward, swinging around a wrist pivot with the arm
-            int tile = heldTile >= 0 ? heldTile
-                    : com.mineclone.inventory.Items.iconTile(heldId);
-            if (tile < 0) return;
+            // leaning forward, swinging around a wrist pivot with the arm.
+            // heldTile (bow pull stages) is a block-atlas T_* tile; anything
+            // else resolves through the item registry so R3 items sample
+            // their atlas_items sheet with the held-proportion tweaks.
+            if (heldId == com.mineclone.inventory.Items.SHIELD) {
+                // vanilla first-person shield: a bigger, centered shield face
+                // (the composed 12x20 vanilla art; x squeezed to the real
+                // face proportion), tilting slightly with the swing
+                tmp.identity()
+                        .translate(0.42f, -0.52f, -0.30f)
+                        .rotateZ(-f * 0.45f)
+                        .rotateX(-f * 0.25f)
+                        .translate(-0.42f, 0.52f, 0.30f)
+                        .translate(0.40f + ox, -0.34f + oy - 0.30f * e, -0.70f)
+                        .rotateY(0.10f + rY)
+                        .rotateZ(0.12f + rZ)
+                        .rotateX(-0.06f + rX)
+                        .scale(0.34f * 12f / 26f, 0.34f, 0.34f)   // 12x26 composed art (plate + handle)
+                        .translate(-0.5f, -0.5f, 0f);
+                itemRenderer.drawHeld(tmp, heldId, 1f);
+                return;
+            }
+            if (System.getenv("HELD_IDENTITY") != null) {
+                tmp.identity().translate(-0.15f, -0.05f, -0.6f).scale(0.9f);
+                if (heldTile >= 0) itemRenderer.drawSprite(tmp, heldTile, 1f);
+                else itemRenderer.drawHeld(tmp, heldId, 1f);
+                return;
+            }
+            // per-shape first-person pose (classic look):
+            //  - tools (pickaxe/axe/shovel/hoe): horizontally mirrored sprite,
+            //    handle toward the hand (bottom-right), head up-left, the art's
+            //    45-degree diagonal preserved (mild tilt only - over-rotating
+            //    stands the handle up and the head arc reads as a broken X)
+            //  - sword: art as-is, blade swept up (verified good)
+            //  - bow / default: mild tilt, art as-is
+            var tool = com.mineclone.inventory.Items.def(heldId) != null
+                    ? com.mineclone.inventory.Items.def(heldId).tool
+                    : com.mineclone.inventory.Items.ToolType.NONE;
+            boolean toolItem = tool == com.mineclone.inventory.Items.ToolType.PICKAXE
+                    || tool == com.mineclone.inventory.Items.ToolType.AXE
+                    || tool == com.mineclone.inventory.Items.ToolType.SHOVEL
+                    || tool == com.mineclone.inventory.Items.ToolType.HOE;
+            if (toolItem) {
+                tmp.identity()
+                        // swing: rotate around the wrist pivot (bottom-right)
+                        .translate(0.42f, -0.52f, -0.30f)
+                        .rotateZ(-f * 0.90f)
+                        .rotateX(-f * 0.45f)
+                        .translate(-0.42f, 0.52f, 0.30f)
+                        // base pose + shared offsets (near screen-parallel like
+                        // the classic flat-item view: minimal yaw so the thin
+                        // extrusion walls never stair-step the diagonal handle)
+                        .translate(0.42f + ox - f * 0.14f,
+                                   -0.32f + oy - f * 0.12f - 0.55f * e,
+                                   -0.72f + oz + 0.08f * e)
+                        .rotateY(0.12f + rY)     // almost flat to the camera,
+                        .rotateZ(0.10f + rZ)     // art diagonal stays ~45 deg
+                        .rotateX(-0.10f + rX)
+                        .scale(0.28f)
+                        .translate(-0.5f, -0.5f, 0f);
+                if (heldTile >= 0) itemRenderer.drawSprite(tmp, heldTile, 1f);
+                else if (System.getenv("HELD_NOMIRROR") != null) itemRenderer.drawHeld(tmp, heldId, 1f);
+                else itemRenderer.drawHeldMirror(tmp, heldId, 1f);
+                return;
+            }
             tmp.identity()
                     // swing: rotate around the wrist pivot (bottom-right)
                     .translate(0.42f, -0.52f, -0.30f)
@@ -569,7 +649,8 @@ public final class CharacterRenderer {
                     .rotateX(-0.20f + rX)          // art diagonal is +45 deg, this
                     .scale(0.26f)                  // lands it ~74 deg (tip up) and
                     .translate(-0.5f, -0.5f, 0f);  // an ~11 deg forward X tilt
-            itemRenderer.drawSprite(tmp, tile, 1f);
+            if (heldTile >= 0) itemRenderer.drawSprite(tmp, heldTile, 1f);
+            else itemRenderer.drawHeld(tmp, heldId, 1f);
         }
     }
 

@@ -1,0 +1,41 @@
+# ============================================================
+#  AtlasCraft - git ignore list (mineclone/ project root)
+# ============================================================
+
+# --- build output (Maven + plain javac fallbacks) ---
+target/
+out/
+buildtmp/
+*.class
+
+# --- deliverables produced at the mineclone root ---
+AtlasCraft.jar
+AtlasCraft-src.zip
+
+# --- legacy deliverable names (stale, do not re-track) ---
+MineClone.jar
+MineClone-src.zip
+
+# --- runtime state, lives only on player machines ---
+saves/
+options.txt
+
+# --- QA / automation leftovers ---
+tool-results/
+out_qa/
+shots/
+com/
+tmp/
+*.tmp
+
+# --- logs and JVM crash dumps ---
+*.log
+hs_err_pid*
+replay_pid*
+
+# --- OS noise ---
+.DS_Store
+Thumbs.db
+
+# --- transient build helper files ---
+sources.txt

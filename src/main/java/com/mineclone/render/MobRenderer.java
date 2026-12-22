@@ -140,7 +140,7 @@ public final class MobRenderer {
 
     private final Shader shader;
     private final TextureAtlas atlas;
-    private final Map<Long, Mesh> boxes = new HashMap<>();   // key: 6 packed tile ids
+    private final Map<BoxKey, Mesh> boxes = new HashMap<>();   // key: exact 6-tile set
     private final Matrix4f model = new Matrix4f();
 
     /** Whole-entity sideways tilt (death fall-over), like EntityRenderer. */
@@ -156,6 +156,9 @@ public final class MobRenderer {
     /** Brightest mob brightness seen this frame - rough local ambient used
      *  for entities Game never passes a light sample for (minecarts). */
     private float frameBright = 0f;
+    /** Camera position captured by begin() (the MOB_PROBE QA scene anchors
+     *  its ring of test mobs around the camera). */
+    private float frameCamX, frameCamY, frameCamZ;
 
     public MobRenderer(TextureAtlas atlas) {
         this.atlas = atlas;
@@ -179,6 +182,9 @@ public final class MobRenderer {
         framePv.set(pv);
         frameValid = true;
         frameBright = 0f;
+        frameCamX = camX;
+        frameCamY = camY;
+        frameCamZ = camZ;
         shader.use();
         shader.setMat4("uPV", pv);
         shader.set("uCam", camX, camY, camZ);
@@ -303,6 +309,7 @@ public final class MobRenderer {
         drawBoats();           // R3-A: boats ticked by MobSpawns, drawn here
         drawProjectiles();     // R3-A: snowballs / wither skulls / pillager bolts
         drawLeadLines();       // R3-A: lead rope segments (LEAD item)
+        drawProbeScene();      // 26.x QA: MOB_PROBE=1 ring of pose-test mobs
         GL11.glDisable(GL11.GL_CULL_FACE);
         GL30.glBindVertexArray(0);
         frameValid = false;
@@ -550,6 +557,136 @@ public final class MobRenderer {
         if (brightness > frameBright) frameBright = brightness;
     }
 
+    // ---- Head-look helpers (26.x polish) ------------------------------------
+
+    /**
+     * Head box: like the centered {@link #drawSheetBox} but the box hangs
+     * off a NECK pivot that applies the mob's head-look first (rotateY
+     * headYaw, then rotateX headPitch at the pivot) - mirroring how
+     * drawLimb applies the walk swing at its pivot. (px,py,pz) is the pivot
+     * in entity-local space; (cx,cy,cz) is the box CENTER relative to that
+     * pivot, so snouts / beaks / ears that share the pivot ride the head.
+     */
+    public void drawSheetHead(Matrix4f pv, Sheet sh, float[][] rects,
+                              double x, double y, double z, float yaw,
+                              double px, double py, double pz,
+                              double cx, double cy, double cz,
+                              double sx, double sy, double sz,
+                              float headYawOff, float headPitch,
+                              float brightness, float flash) {
+        if (sh == null) return;
+        model.translation((float) x, (float) y, (float) z)
+                .rotateY(yaw)
+                .rotateZ(roll)
+                .translate((float) px, (float) py, (float) pz)
+                .rotateY(headYawOff)
+                .rotateX(headPitch)
+                .translate((float) cx, (float) cy, (float) cz)
+                .scale((float) sx, (float) sy, (float) sz);
+        drawSheet(pv, sh, rects, brightness, flash);
+        if (brightness > frameBright) frameBright = brightness;
+    }
+
+    /**
+     * Legacy-atlas twin of {@link #drawSheetHead} for Game.drawMob's
+     * procedural fallback path (used only when a vanilla sheet is missing):
+     * same pivot + head-look transform, per-face atlas tiles instead of
+     * sheet rects.
+     */
+    public void drawHeadBox(Matrix4f pv,
+                            double x, double y, double z, float yaw,
+                            double px, double py, double pz,
+                            double cx, double cy, double cz,
+                            double sx, double sy, double sz,
+                            float headYawOff, float headPitch,
+                            int[] tiles, float brightness, float flash) {
+        model.translation((float) x, (float) y, (float) z)
+                .rotateY(yaw)
+                .rotateZ(roll)
+                .translate((float) px, (float) py, (float) pz)
+                .rotateY(headYawOff)
+                .rotateX(headPitch)
+                .translate((float) cx, (float) cy, (float) cz)
+                .scale((float) sx, (float) sy, (float) sz);
+        draw(pv, tiles, brightness, flash);
+        if (brightness > frameBright) frameBright = brightness;
+    }
+
+    /**
+     * Tail variant: box pivoted at its root and swaying around the local
+     * Y axis (side-to-side wag) - the classic cat tail sweep. (px,py,pz)
+     * is the root pivot in entity-local space, (cx,cy,cz) the box CENTER
+     * relative to that pivot, so a backward-extending tail keeps its rest
+     * pose at sway = 0 and only the tip sweeps.
+     */
+    private void drawSheetTail(Matrix4f pv, Sheet sh, float[][] rects,
+                               double x, double y, double z, float yaw,
+                               double px, double py, double pz,
+                               double cx, double cy, double cz,
+                               double sx, double sy, double sz,
+                               float swayY, float brightness, float flash) {
+        model.translation((float) x, (float) y, (float) z)
+                .rotateY(yaw)
+                .rotateZ(roll)
+                .translate((float) px, (float) py, (float) pz)
+                .rotateY(swayY)
+                .translate((float) cx, (float) cy, (float) cz)
+                .scale((float) sx, (float) sy, (float) sz);
+        drawSheet(pv, sh, rects, brightness, flash);
+        if (brightness > frameBright) frameBright = brightness;
+    }
+
+    /**
+     * QA debug override: MOB_HEAD_POSE="yawDeg,pitchDeg" forces every mob
+     * head into one fixed pose so screenshots can verify the head pivots
+     * without waiting for the AI (unset = the real per-mob pose).
+     */
+    private static final float[] DEBUG_HEAD_POSE = parseDebugHeadPose();
+
+    private static float[] parseDebugHeadPose() {
+        String p = System.getenv("MOB_HEAD_POSE");
+        if (p == null) return null;
+        try {
+            int c = p.indexOf(',');
+            return new float[] {
+                    (float) Math.toRadians(Double.parseDouble(p.substring(0, c))),
+                    (float) Math.toRadians(Double.parseDouble(p.substring(c + 1))) };
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** This mob's head yaw for rendering (QA pose override respected). */
+    private static float headYawOf(Mob m) {
+        float[] dbg = DEBUG_HEAD_POSE;
+        if (dbg != null) return dbg[0];
+        return m == null ? 0 : m.headYaw;
+    }
+
+    /** This mob's head pitch for rendering (QA pose override respected). */
+    private static float headPitchOf(Mob m) {
+        float[] dbg = DEBUG_HEAD_POSE;
+        if (dbg != null) return dbg[1];
+        return m == null ? 0 : m.headPitch;
+    }
+
+    /**
+     * Idle-life breathing: a slow ~1.5% body pulse (subtle, vanilla-ish),
+     * phase-offset per mob via its net id hash. Returns the grown height;
+     * callers re-centre the body box on its unchanged bottom edge with
+     * {@link #breathOy} so the feet stay planted.
+     */
+    private static float breath(Mob m) {
+        if (m == null) return 1f;
+        float ph = (float) (Math.floorMod(m.netId, 977L) / 977.0 * Math.PI * 2);
+        return 1f + 0.015f * (float) Math.sin((float) m.age * 1.9f + ph);
+    }
+
+    /** Body box center for a breathing pulse, bottom edge unchanged. */
+    private static double breathOy(double oy, double sy, float b) {
+        return (oy - sy / 2.0) + sy * b / 2.0;
+    }
+
     private void drawSheet(Matrix4f pv, Sheet sh, float[][] rects,
                            float brightness, float flash) {
         shader.use();
@@ -722,32 +859,38 @@ public final class MobRenderer {
                 float[][] tailR = vanillaUV(skin, 42, 36, 3, 14, 4);
                 float[][] earR = vanillaUV(skin, 19, 16, 2, 3, 1);
                 float sw = legSwing(swing, amt, 0.7f);
+                float b = breath(m);
+                float hy = headYawOf(m), hp = headPitchOf(m);
                 // legs first (behind the body): hip 0.72, length 0.70
                 drawQuadLegs(pv, skin, legR, x, y, z, yaw, swing, amt,
                         0.72, 0.42, -0.42, 0.25, 0.25, 0.70, bright, flash);
                 // body: 0.625w x 0.625h x 1.375l, bottom y ~0.71
                 drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
-                        0, 1.02, -0.05, 0.625, 0.625, 1.375, bright, flash);
-                // tail: angled back limb from the rear top
+                        0, breathOy(1.02, 0.625, b), -0.05, 0.625, 0.625 * b, 1.375, bright, flash);
+                // tail: angled back limb from the rear top, gentle fly-swish
+                float swish = (float) Math.sin(m.age * 1.9f + netHash * 0.7f)
+                        * 0.15f;
                 drawSheetBox(pv, skin, tailR, x, y, z, yaw,
-                        0, 1.30, 0.62, 0.19, 0.85, 0.25, -1.1f, bright, flash);
+                        0, 1.30, 0.62, 0.19, 0.85, 0.25, -1.1f + swish, bright, flash);
                 // mane strip along the top rear of the neck
                 drawSheetBox(pv, skin, maneR, x, y, z, yaw,
                         0, 1.42, -0.35, 0.3, 0.55, 0.22, bright, flash);
-                // neck: angled limb leaning forward (~55 deg) from body front
+                // neck: angled limb from the head base down-back into the chest
+                // (26.x fix: the old pivot sat 0.2 too low + behind, leaving the
+                // head visibly detached from the neck stub)
                 drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
-                        0, 1.32, -0.52, 0.36, 0.6, 0.36, -1.0f, bright, flash);
-                // head: 0.375 x 0.3125 x 0.4375 attached to the neck top
-                drawSheetBox(pv, skin, headR, x, y, z, yaw,
-                        0, 1.55, -0.86, 0.38, 0.32, 0.46, bright, flash);
+                        0, 1.52, -0.64, 0.36, 0.58, 0.36, -1.05f, bright, flash);
+                // head + mouth + ears share the head pivot (0, 1.55, -0.80)
+                drawSheetHead(pv, skin, headR, x, y, z, yaw,
+                        0, 1.55, -0.80, 0, 0, -0.06, 0.38, 0.32, 0.46, hy, hp, bright, flash);
                 // upper mouth / muzzle under the head front
-                drawSheetBox(pv, skin, mouthR, x, y, z, yaw,
-                        0, 1.44, -1.08, 0.25, 0.31, 0.31, bright, flash);
+                drawSheetHead(pv, skin, mouthR, x, y, z, yaw,
+                        0, 1.55, -0.80, 0, -0.11, -0.28, 0.25, 0.31, 0.31, hy, hp, bright, flash);
                 // ears
-                drawSheetBox(pv, skin, earR, x, y, z, yaw,
-                        -0.08, 1.76, -0.78, 0.13, 0.19, 0.06, bright, flash);
-                drawSheetBox(pv, skin, earR, x, y, z, yaw,
-                        0.08, 1.76, -0.78, 0.13, 0.19, 0.06, bright, flash);
+                drawSheetHead(pv, skin, earR, x, y, z, yaw,
+                        0, 1.55, -0.80, -0.08, 0.21, 0.02, 0.13, 0.19, 0.06, hy, hp, bright, flash);
+                drawSheetHead(pv, skin, earR, x, y, z, yaw,
+                        0, 1.55, -0.80, 0.08, 0.21, 0.02, 0.13, 0.19, 0.06, hy, hp, bright, flash);
                 // saddle overlay (real equipment sheet)
                 if (m.saddled) {
                     Sheet sad = sheet("/assets/mc26/entity/equipment/horse_saddle/saddle.png");
@@ -794,6 +937,8 @@ public final class MobRenderer {
                 float[][] legHindR = vanillaUV(skin, 58, 16, 5, 21, 5);
                 float[][] legHindR2 = vanillaUV(skin, 94, 16, 5, 21, 5);
                 float sw = legSwing(swing, amt, 0.6f);
+                float b = breath(m);
+                float hy = headYawOf(m), hp = headPitchOf(m);
                 // long legs (5x21x5 px), feet on the ground
                 drawSheetBox(pv, skin, legHindR, x, y, z, yaw,
                         -0.31, 1.31, 0.53, 0.3125, 1.3125, 0.3125, sw, bright, flash);
@@ -805,24 +950,25 @@ public final class MobRenderer {
                         0.31, 1.31, -0.59, 0.3125, 1.3125, 0.3125, sw, bright, flash);
                 // big body: 0.94w x 0.75h x 1.69l
                 drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
-                        0, 1.68, -0.03, 0.9375, 0.75, 1.6875, bright, flash);
+                        0, breathOy(1.68, 0.75, b), -0.03, 0.9375, 0.75 * b, 1.6875, bright, flash);
                 // hump on top, toward the back
                 drawSheetBox(pv, skin, humpR, x, y, z, yaw,
                         0, 2.18, -0.28, 0.5625, 0.3125, 0.6875, bright, flash);
                 // tall neck at the front
                 drawSheetBox(pv, skin, neckR, x, y, z, yaw,
                         0, 2.02, -0.72, 0.4375, 0.875, 0.4375, bright, flash);
-                // long head (7x8x19) lying forward on the neck top
-                drawSheetBox(pv, skin, headR, x, y, z, yaw,
-                        0, 2.55, -1.02, 0.4375, 0.5, 1.1875, bright, flash);
+                // long head (7x8x19), muzzle tip and ears share the head pivot
+                // (0, 2.45, -0.80) at the neck top
+                drawSheetHead(pv, skin, headR, x, y, z, yaw,
+                        0, 2.45, -0.80, 0, 0.10, -0.22, 0.4375, 0.5, 1.1875, hy, hp, bright, flash);
                 // muzzle tip
-                drawSheetBox(pv, skin, muzzleR, x, y, z, yaw,
-                        0, 2.50, -1.55, 0.3125, 0.3125, 0.375, bright, flash);
+                drawSheetHead(pv, skin, muzzleR, x, y, z, yaw,
+                        0, 2.45, -0.80, 0, 0.05, -0.75, 0.3125, 0.3125, 0.375, hy, hp, bright, flash);
                 // ears
-                drawSheetBox(pv, skin, vanillaUV(skin, 45, 0, 3, 1, 2), x, y, z, yaw,
-                        -0.16, 2.86, -0.60, 0.19, 0.07, 0.125, bright, flash);
-                drawSheetBox(pv, skin, vanillaUV(skin, 67, 0, 3, 1, 2), x, y, z, yaw,
-                        0.16, 2.86, -0.60, 0.19, 0.07, 0.125, bright, flash);
+                drawSheetHead(pv, skin, vanillaUV(skin, 45, 0, 3, 1, 2), x, y, z, yaw,
+                        0, 2.45, -0.80, -0.16, 0.41, 0.20, 0.19, 0.07, 0.125, hy, hp, bright, flash);
+                drawSheetHead(pv, skin, vanillaUV(skin, 67, 0, 3, 1, 2), x, y, z, yaw,
+                        0, 2.45, -0.80, 0.16, 0.41, 0.20, 0.19, 0.07, 0.125, hy, hp, bright, flash);
                 break;
             }
 
@@ -840,6 +986,8 @@ public final class MobRenderer {
                 float[][] bodyR = vanillaUV(skin, 29, 0, 12, 18, 10);
                 float[][] legR = vanillaUV(skin, 29, 29, 4, 14, 4);
                 float sw = legSwing(swing, amt, 0.6f);
+                float b = breath(m);
+                float hy = headYawOf(m), hp = headPitchOf(m);
                 drawSheetBox(pv, skin, legR, x, y, z, yaw,
                         -0.22, 0.875, 0.375, 0.25, 0.875, 0.25, sw, bright, flash);
                 drawSheetBox(pv, skin, legR, x, y, z, yaw,
@@ -849,17 +997,18 @@ public final class MobRenderer {
                 drawSheetBox(pv, skin, legR, x, y, z, yaw,
                         0.22, 0.875, -0.31, 0.25, 0.875, 0.25, sw, bright, flash);
                 drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
-                        0, 1.06, 0.05, 0.75, 0.62, 1.125, bright, flash);
-                // long upright neck + small head on top
+                        0, breathOy(1.06, 0.62, b), 0.05, 0.75, 0.62 * b, 1.125, bright, flash);
+                // long upright neck + small head; head + ears share the pivot
+                // (0, 2.10, -0.55) at the neck top
                 drawSheetBox(pv, skin, neckR, x, y, z, yaw,
                         0, 1.60, -0.44, 0.5, 1.125, 0.375, bright, flash);
-                drawSheetBox(pv, skin, headR, x, y, z, yaw,
-                        0, 2.02, -0.72, 0.25, 0.25, 0.5625, bright, flash);
+                drawSheetHead(pv, skin, headR, x, y, z, yaw,
+                        0, 2.10, -0.55, 0, -0.08, -0.17, 0.25, 0.25, 0.5625, hy, hp, bright, flash);
                 // long llama ears
-                drawSheetBox(pv, skin, earR, x, y, z, yaw,
-                        -0.13, 2.20, -0.55, 0.19, 0.19, 0.125, bright, flash);
-                drawSheetBox(pv, skin, earR, x, y, z, yaw,
-                        0.13, 2.20, -0.55, 0.19, 0.19, 0.125, bright, flash);
+                drawSheetHead(pv, skin, earR, x, y, z, yaw,
+                        0, 2.10, -0.55, -0.13, 0.10, 0.0, 0.19, 0.19, 0.125, hy, hp, bright, flash);
+                drawSheetHead(pv, skin, earR, x, y, z, yaw,
+                        0, 2.10, -0.55, 0.13, 0.10, 0.0, 0.19, 0.19, 0.125, hy, hp, bright, flash);
                 break;
             }
 
@@ -873,20 +1022,30 @@ public final class MobRenderer {
                 float[][] legR = vanillaUV(skin, 30, 14, 4, 6, 4);
                 float[][] tailR = vanillaUV(skin, 0, 32, 3, 12, 3);
                 float base = m.sitting ? 0.34f : 0.42f;
+                float b = breath(m);
+                float hy = headYawOf(m), hp = headPitchOf(m);
                 drawQuadLegs(pv, skin, legR, x, y, z, yaw, m.sitting ? 0 : swing, amt,
                         base, 0.18, -0.16, 0.14, 0.12, base, bright, flash);
                 drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
-                        0, base + 0.22, 0.04, 0.36, 0.32, 0.72, bright, flash);
-                drawSheetBox(pv, skin, headR, x, y, z, yaw,
-                        0, base + 0.42, -0.42, 0.42, 0.34, 0.4, bright, flash);
+                        0, breathOy(base + 0.22, 0.32, b), 0.04, 0.36, 0.32 * b, 0.72, bright, flash);
+                // head + ears share the neck pivot (0, base+0.34, -0.28)
+                drawSheetHead(pv, skin, headR, x, y, z, yaw,
+                        0, base + 0.34, -0.28, 0, 0.08, -0.14, 0.42, 0.34, 0.4, hy, hp, bright, flash);
                 // ears
-                drawSheetBox(pv, skin, headR, x, y, z, yaw,
-                        -0.12, base + 0.62, -0.4, 0.09, 0.12, 0.09, bright, flash);
-                drawSheetBox(pv, skin, headR, x, y, z, yaw,
-                        0.12, base + 0.62, -0.4, 0.09, 0.12, 0.09, bright, flash);
-                // tail (sways)
-                drawSheetBox(pv, skin, tailR, x, y, z, yaw,
-                        0, base + 0.3, 0.48, 0.1, 0.1, 0.5, bright, flash);
+                drawSheetHead(pv, skin, headR, x, y, z, yaw,
+                        0, base + 0.34, -0.28, -0.12, 0.28, -0.12, 0.09, 0.12, 0.09, hy, hp, bright, flash);
+                drawSheetHead(pv, skin, headR, x, y, z, yaw,
+                        0, base + 0.34, -0.28, 0.12, 0.28, -0.12, 0.09, 0.12, 0.09, hy, hp, bright, flash);
+                // tail: pivot at the root so it actually sways now (the old
+                // build labeled it "sways" but drew it rigid)
+                float tailPh = (float) (Math.floorMod(m == null ? 0L : m.netId,
+                        977L) / 977.0 * Math.PI * 2);
+                float tailSway = (float) Math.sin((m == null ? 0f : m.age)
+                        * 2.6f + tailPh) * 0.3f
+                        + legSwing(m.sitting ? 0 : swing, amt, 0.6f) * 0.5f;
+                drawSheetTail(pv, skin, tailR, x, y, z, yaw,
+                        0, base + 0.3, 0.23, 0, 0, 0.25,
+                        0.1, 0.1, 0.5, tailSway, bright, flash);
                 // collar (real overlay sheet) when tamed
                 if (m.tamed) {
                     Sheet col = sheet("/assets/mc26/entity/cat/cat_collar.png");
@@ -917,27 +1076,31 @@ public final class MobRenderer {
                 float[][] wingR = vanillaUV(skin, 0, 18, 9, 6, 1);
                 float[][] stingR = vanillaUV(skin, 26, 7, 1, 1, 2);
                 float[][] antR = vanillaUV(skin, 2, 0, 1, 2, 3);
-                // fuzzy cube hovering (the mob AI keeps it airborne)
+                // fuzzy cube hovering (the mob AI keeps it airborne); the
+                // whole front cluster rides the head pivot so the bee looks
+                float hy = headYawOf(m), hp = headPitchOf(m);
                 float bob = (float) Math.sin(m.age * 6.0) * 0.03f;
                 float by = 0.42f + bob;
-                drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
-                        0, by, 0, 0.4375, 0.4375, 0.625, bright, flash);
+                drawSheetHead(pv, skin, bodyR, x, y, z, yaw,
+                        0, by, -0.10, 0, 0, 0.10, 0.4375, 0.4375, 0.625, hy, hp, bright, flash);
                 // stinger (tiny dark spike on the back top)
-                drawSheetBox(pv, skin, stingR, x, y, z, yaw,
-                        0, by + 0.16, 0.36, 0.06, 0.06, 0.12, bright, flash);
+                drawSheetHead(pv, skin, stingR, x, y, z, yaw,
+                        0, by, -0.10, 0, 0.16, 0.46, 0.06, 0.06, 0.12, hy, hp, bright, flash);
                 // antennae at the front top
-                drawSheetBox(pv, skin, antR, x, y, z, yaw,
-                        -0.10, by + 0.24, -0.20, 0.06, 0.12, 0.18, bright, flash);
-                drawSheetBox(pv, skin, antR, x, y, z, yaw,
-                        0.10, by + 0.24, -0.20, 0.06, 0.12, 0.18, bright, flash);
+                drawSheetHead(pv, skin, antR, x, y, z, yaw,
+                        0, by, -0.10, -0.10, 0.24, -0.10, 0.06, 0.12, 0.18, hy, hp, bright, flash);
+                drawSheetHead(pv, skin, antR, x, y, z, yaw,
+                        0, by, -0.10, 0.10, 0.24, -0.10, 0.06, 0.12, 0.18, hy, hp, bright, flash);
                 // three tiny leg slabs under the body
                 for (int lz = 0; lz < 3; lz++) {
                     drawSheetBox(pv, skin, wingR, x, y, z, yaw,
                             0, 0.20 + bob, -0.18 + lz * 0.18,
                             0.44, 0.09, 0.02, bright, flash);
                 }
-                // fluttering wings on top, mirrored, fast flap
-                float flap = (float) Math.sin(m.age * 34.0) * 0.75f;
+                // fluttering wings on top, mirrored, fast flap (angry bees
+                // buzz faster and harder; hover amp scales a little with speed)
+                float flap = (float) Math.sin(m.age * (m.angry ? 44f : 30f))
+                        * (0.6f + 0.25f * Math.min(1f, amt));
                 drawSheetBox(pv, skin, wingR, x, y, z, yaw,
                         -0.36, by + 0.26, -0.03, 0.5625, 0.03, 0.375, flap, bright, flash);
                 drawSheetBox(pv, skin, wingR, x, y, z, yaw,
@@ -952,16 +1115,22 @@ public final class MobRenderer {
                 if (skin == null) break;
                 float[][] bodyR = vanillaUV(skin, 0, 0, 10, 8, 22);
                 float[][] finR = vanillaUV(skin, 40, 8, 8, 6, 6);
+                float b = breath(m);
+                float hy = headYawOf(m), hp = headPitchOf(m);
+                // polish: bank subtly into turns (head yaw = turn intent)
+                // and keep the tail fin lazily kicking - dolphins never sit still
+                roll = savedRoll + Math.max(-0.3f, Math.min(0.3f, hy * 0.5f));
+                float kick = (float) Math.sin(m.age * 3.6f) * 0.22f;
                 drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
-                        0, 0.32, 0.1, 0.5, 0.44, 1.35, bright, flash);
-                // snout
-                drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
-                        0, 0.28, -0.68, 0.18, 0.18, 0.35, bright, flash);
-                // dorsal + tail fins
+                        0, breathOy(0.32, 0.44, b), 0.1, 0.5, 0.44 * b, 1.35, bright, flash);
+                // snout rides the head pivot (0, 0.32, -0.35)
+                drawSheetHead(pv, skin, bodyR, x, y, z, yaw,
+                        0, 0.32, -0.35, 0, -0.04, -0.33, 0.18, 0.18, 0.35, hy, hp, bright, flash);
+                // dorsal + tail fins (tail flutters around its center)
                 drawSheetBox(pv, skin, finR, x, y, z, yaw,
                         0, 0.62, 0.15, 0.1, 0.3, 0.35, bright, flash);
                 drawSheetBox(pv, skin, finR, x, y, z, yaw,
-                        0, 0.34, 0.85, 0.08, 0.28, 0.4, bright, flash);
+                        0, 0.48, 0.85, 0.08, 0.28, 0.4, kick, bright, flash);
                 // flippers
                 drawSheetBox(pv, skin, finR, x, y, z, yaw,
                         -0.3, 0.24, -0.1, 0.1, 0.08, 0.4, bright, flash);
@@ -979,18 +1148,27 @@ public final class MobRenderer {
                 float[][] headR = vanillaUV(skin, 0, 24, 8, 8, 8);
                 float[][] gillR = vanillaUV(skin, 0, 40, 4, 6, 4);
                 float[][] legR = vanillaUV(skin, 28, 8, 4, 4, 4);
+                float b = breath(m);
+                float hy = headYawOf(m), hp = headPitchOf(m);
                 drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
-                        0, 0.22, 0.1, 0.4, 0.32, 0.72, bright, flash);
-                drawSheetBox(pv, skin, headR, x, y, z, yaw,
-                        0, 0.26, -0.42, 0.34, 0.28, 0.3, bright, flash);
-                // three gill pairs
-                for (int i = 0; i < 3; i++) {
-                    float zo = -0.5f + i * 0.13f;
-                    drawSheetBox(pv, skin, gillR, x, y, z, yaw,
-                            -0.22, 0.3 + i * 0.03, zo, 0.07, 0.14, 0.07, bright, flash);
-                    drawSheetBox(pv, skin, gillR, x, y, z, yaw,
-                            0.22, 0.3 + i * 0.03, zo, 0.07, 0.14, 0.07, bright, flash);
-                }
+                        0, breathOy(0.22, 0.32, b), 0.1, 0.4, 0.32 * b, 0.72, bright, flash);
+                // head + the two head-side gill pairs share the neck pivot
+                // (0, 0.26, -0.28)
+                drawSheetHead(pv, skin, headR, x, y, z, yaw,
+                        0, 0.26, -0.28, 0, 0, -0.14, 0.34, 0.28, 0.3, hy, hp, bright, flash);
+                // three gill pairs (first two ride the head, like vanilla)
+                drawSheetHead(pv, skin, gillR, x, y, z, yaw,
+                        0, 0.26, -0.28, -0.22, 0.04, -0.22, 0.07, 0.14, 0.07, hy, hp, bright, flash);
+                drawSheetHead(pv, skin, gillR, x, y, z, yaw,
+                        0, 0.26, -0.28, 0.22, 0.04, -0.22, 0.07, 0.14, 0.07, hy, hp, bright, flash);
+                drawSheetHead(pv, skin, gillR, x, y, z, yaw,
+                        0, 0.26, -0.28, -0.22, 0.07, -0.09, 0.07, 0.14, 0.07, hy, hp, bright, flash);
+                drawSheetHead(pv, skin, gillR, x, y, z, yaw,
+                        0, 0.26, -0.28, 0.22, 0.07, -0.09, 0.07, 0.14, 0.07, hy, hp, bright, flash);
+                drawSheetBox(pv, skin, gillR, x, y, z, yaw,
+                        -0.22, 0.36, -0.24, 0.07, 0.14, 0.07, bright, flash);
+                drawSheetBox(pv, skin, gillR, x, y, z, yaw,
+                        0.22, 0.36, -0.24, 0.07, 0.14, 0.07, bright, flash);
                 // tail
                 drawSheetBox(pv, skin, gillR, x, y, z, yaw,
                         0, 0.24, 0.55, 0.1, 0.14, 0.35, bright, flash);
@@ -1017,19 +1195,24 @@ public final class MobRenderer {
                 float[][] armR = vanillaUV(skin, 40, 40, 8, 26, 8);
                 float[][] legR = vanillaUV(skin, 64, 64, 8, 24, 8);
                 float sw = legSwing(swing, amt, 0.45f);
+                float b = breath(m);
+                float hy = headYawOf(m), hp = headPitchOf(m);
                 drawSheetBox(pv, skin, legR, x, y, z, yaw, -0.22, 0.95, 0,
                         0.34, 0.95, 0.34, sw, bright, flash);
                 drawSheetBox(pv, skin, legR, x, y, z, yaw, 0.22, 0.95, 0,
                         0.34, 0.95, 0.34, -sw, bright, flash);
                 drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
-                        0, 1.62, 0, 1.1, 1.3, 0.6, bright, flash);
-                // long hanging arms
-                drawSheetBox(pv, skin, armR, x, y, z, yaw, -0.82, 2.2, 0,
-                        0.42, 1.5, 0.42, bright, flash);
-                drawSheetBox(pv, skin, armR, x, y, z, yaw, 0.82, 2.2, 0,
-                        0.42, 1.5, 0.42, bright, flash);
-                drawSheetBox(pv, skin, headR, x, y, z, yaw,
-                        0, 2.5, 0, 0.85, 0.55, 0.55, bright, flash);
+                        0, breathOy(1.62, 1.3, b), 0, 1.1, 1.3 * b, 0.6, bright, flash);
+                // long hanging arms, pivoted at the shoulders and swaying
+                // counter to the stride (vanilla golems walk with heavy arms)
+                float armSw = legSwing(swing, amt, 0.3f);
+                drawSheetBox(pv, skin, armR, x, y, z, yaw, -0.82, 2.95, 0,
+                        0.42, 1.5, 0.42, -armSw, bright, flash);
+                drawSheetBox(pv, skin, armR, x, y, z, yaw, 0.82, 2.95, 0,
+                        0.42, 1.5, 0.42, armSw, bright, flash);
+                // head rides the neck pivot (0, 2.27, 0) at the body top
+                drawSheetHead(pv, skin, headR, x, y, z, yaw,
+                        0, 2.27, 0, 0, 0.23, 0, 0.85, 0.55, 0.55, hy, hp, bright, flash);
                 // crackiness overlay when damaged
                 if (m.hp < Mob.maxHp(Mob.Type.IRON_GOLEM) * 0.4) {
                     Sheet crack = sheet("/assets/mc26/entity/iron_golem/iron_golem_crackiness_medium.png");
@@ -1049,15 +1232,20 @@ public final class MobRenderer {
                 float[][] bodyR = vanillaUV(skin, 0, 32, 12, 12, 16);
                 float[][] headR = vanillaUV(skin, 0, 0, 8, 8, 8);
                 float[][] stickR = vanillaUV(skin, 40, 16, 4, 12, 4);
+                float b = breath(m);
+                float hy = headYawOf(m), hp = headPitchOf(m);
+                // proportion fix (26.x): real vanilla body is 12x12x16 px
+                // (0.75 x 0.75 x 1.0) and the old build left a 0.24 gap under
+                // the head - the head now sits directly on the body
                 drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
-                        0, 0.48, 0, 0.7, 0.7, 0.9, bright, flash);
-                drawSheetBox(pv, skin, headR, x, y, z, yaw,
-                        0, 1.32, 0, 0.5, 0.5, 0.5, bright, flash);
-                // stick arms
+                        0, breathOy(0.48, 0.75, b), 0, 0.75, 0.75 * b, 1.0, bright, flash);
+                drawSheetHead(pv, skin, headR, x, y, z, yaw,
+                        0, 0.87, 0, 0, 0.21, 0, 0.5, 0.5, 0.5, hy, hp, bright, flash);
+                // stick arms now swing with the stride
                 float sw = legSwing(swing, amt, 0.6f);
-                drawSheetBox(pv, skin, stickR, x, y, z, yaw, -0.45, 0.9, 0,
+                drawSheetBox(pv, skin, stickR, x, y, z, yaw, -0.45, 0.95, 0,
                         0.1, 0.7, 0.1, sw, bright, flash);
-                drawSheetBox(pv, skin, stickR, x, y, z, yaw, 0.45, 0.9, 0,
+                drawSheetBox(pv, skin, stickR, x, y, z, yaw, 0.45, 0.95, 0,
                         0.1, 0.7, 0.1, -sw, bright, flash);
                 break;
             }
@@ -1075,24 +1263,30 @@ public final class MobRenderer {
                 float[][] legR = vanillaUV(skin, 0, 35, 4, 12, 4);
                 float[][] leg2R = vanillaUV(skin, 16, 35, 4, 12, 4);
                 float sw = legSwing(swing, amt, 0.8f);
-                drawSheetBox(pv, skin, legR, x, y, z, yaw, -0.13, 0.86, 0,
-                        0.24, 0.86, 0.24, sw, bright, flash);
-                drawSheetBox(pv, skin, leg2R, x, y, z, yaw, 0.13, 0.86, 0,
-                        0.24, 0.86, 0.24, -sw, bright, flash);
+                float b = breath(m);
+                float hy = headYawOf(m), hp = headPitchOf(m);
+                // proportion fix (26.x): vanilla renders illagers at a 0.9375
+                // scale - legs 0.70 + torso 0.70 + head 0.59; the old build had
+                // stretched 0.86 legs and did not match the villager beside it
+                drawSheetBox(pv, skin, legR, x, y, z, yaw, -0.12, 0.70, 0,
+                        0.23, 0.70, 0.23, sw, bright, flash);
+                drawSheetBox(pv, skin, leg2R, x, y, z, yaw, 0.12, 0.70, 0,
+                        0.23, 0.70, 0.23, -sw, bright, flash);
                 drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
-                        0, 1.18, 0, 0.54, 0.78, 0.3, bright, flash);
+                        0, breathOy(1.05, 0.70, b), 0, 0.47, 0.70 * b, 0.23, bright, flash);
                 // arms: pillager holds the crossbow low, vindicator raises the axe
                 float armBase = m.variant == 1 ? 1.1f : 0.35f;
                 float armSw = (float) Math.sin(swing + Math.PI) * 0.2f * amt;
-                drawSheetBox(pv, skin, armR, x, y, z, yaw, -0.35, 1.5, -0.02,
-                        0.2, 0.62, 0.2, armBase + armSw, bright, flash);
-                drawSheetBox(pv, skin, armR, x, y, z, yaw, 0.35, 1.5, -0.02,
-                        0.2, 0.62, 0.2, armBase - armSw, bright, flash);
-                drawSheetBox(pv, skin, headR, x, y, z, yaw,
-                        0, 1.68, 0, 0.5, 0.6, 0.5, bright, flash);
+                drawSheetBox(pv, skin, armR, x, y, z, yaw, -0.35, 1.35, -0.02,
+                        0.23, 0.70, 0.23, armBase + armSw, bright, flash);
+                drawSheetBox(pv, skin, armR, x, y, z, yaw, 0.35, 1.35, -0.02,
+                        0.23, 0.70, 0.23, armBase - armSw, bright, flash);
+                // head + unibrow band share the neck pivot (0, 1.40, 0)
+                drawSheetHead(pv, skin, headR, x, y, z, yaw,
+                        0, 1.40, 0, 0, 0.30, 0, 0.47, 0.59, 0.47, hy, hp, bright, flash);
                 // unibrow+gray head band (real head top rect)
-                drawSheetBox(pv, skin, vanillaUV(skin, 32, 0, 10, 4, 4),
-                        x, y, z, yaw, 0, 1.99, 0, 0.52, 0.1, 0.52, bright, flash);
+                drawSheetHead(pv, skin, vanillaUV(skin, 32, 0, 10, 4, 4),
+                        x, y, z, yaw, 0, 1.40, 0, 0, 0.59, 0, 0.52, 0.1, 0.52, hy, hp, bright, flash);
                 // captain: dark banner-ish sash box (flag on the back)
                 if (m.isCaptain) {
                     drawSheetBox(pv, skin, vanillaUV(skin, 56, 19, 4, 12, 4),
@@ -1110,18 +1304,21 @@ public final class MobRenderer {
                 float[][] sideR = vanillaUV(skin, 32, 0, 6, 6, 6);
                 float[][] ribR = vanillaUV(skin, 0, 17, 6, 10, 8);
                 float[][] spineR = vanillaUV(skin, 20, 17, 4, 14, 4);
+                float b = breath(m);
+                float hy = headYawOf(m), hp = headPitchOf(m);
                 // ribcage + spine
                 drawSheetBox(pv, skin, ribR, x, y, z, yaw,
-                        0, 2.3, 0, 0.75, 0.95, 0.55, bright, flash);
+                        0, breathOy(2.3, 0.95, b), 0, 0.75, 0.95 * b, 0.55, bright, flash);
                 drawSheetBox(pv, skin, spineR, x, y, z, yaw,
                         0, 1.35, 0.05, 0.28, 1.1, 0.28, bright, flash);
-                // three heads
-                drawSheetBox(pv, skin, headR, x, y, z, yaw,
-                        0, 3.05, 0, 0.62, 0.62, 0.62, bright, flash);
-                drawSheetBox(pv, skin, sideR, x, y, z, yaw,
-                        -0.78, 2.95, 0.08, 0.46, 0.46, 0.46, bright, flash);
-                drawSheetBox(pv, skin, sideR, x, y, z, yaw,
-                        0.78, 2.95, 0.08, 0.46, 0.46, 0.46, bright, flash);
+                // three heads: the center one tracks the look target, the side
+                // heads follow at half strength
+                drawSheetHead(pv, skin, headR, x, y, z, yaw,
+                        0, 2.80, 0.02, 0, 0.25, -0.02, 0.62, 0.62, 0.62, hy, hp, bright, flash);
+                drawSheetHead(pv, skin, sideR, x, y, z, yaw,
+                        0, 2.80, 0.02, -0.78, 0.15, 0.06, 0.46, 0.46, 0.46, hy * 0.5f, hp * 0.5f, bright, flash);
+                drawSheetHead(pv, skin, sideR, x, y, z, yaw,
+                        0, 2.80, 0.02, 0.78, 0.15, 0.06, 0.46, 0.46, 0.46, hy * 0.5f, hp * 0.5f, bright, flash);
                 // invulnerable spawn-ramp armor shell (real overlay sheet)
                 if (m.witherInvulnerable()) {
                     Sheet armor = firstSheet(
@@ -1173,14 +1370,17 @@ public final class MobRenderer {
         float[][] headR = vanillaUV(skin, 0, 0, 8, 8, 8);
         float[][] bodyR = vanillaUV(skin, 28, 8, 10, 16, 8);
         float[][] legR = vanillaUV(skin, 0, 16, 4, 6, 4);
+        float b = breath(m);
+        float hy = headYawOf(m), hp = headPitchOf(m);
         drawQuadLegs(pv, skin, legR, x, y, z, yaw, swing, amt,
                 0.375, 0.30, -0.26, 0.19, 0.25, 0.375, bright, flash);
         drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
-                0, 0.625, 0.06, 0.625, 0.5, 1.0, bright, flash);
-        drawSheetBox(pv, skin, headR, x, y, z, yaw,
-                0, 0.75, -0.52, 0.5, 0.5, 0.5, bright, flash);
-        drawSheetBox(pv, skin, vanillaUV(skin, 16, 16, 4, 3, 1), x, y, z, yaw,
-                0, 0.70, -0.81, 0.25, 0.19, 0.06, bright, flash);
+                0, breathOy(0.625, 0.5, b), 0.06, 0.625, 0.5 * b, 1.0, bright, flash);
+        // head + snout share the neck pivot (0, 0.70, -0.45) and ride the look
+        drawSheetHead(pv, skin, headR, x, y, z, yaw,
+                0, 0.70, -0.45, 0, 0.05, -0.07, 0.5, 0.5, 0.5, hy, hp, bright, flash);
+        drawSheetHead(pv, skin, vanillaUV(skin, 16, 16, 4, 3, 1), x, y, z, yaw,
+                0, 0.70, -0.45, 0, 0.0, -0.36, 0.25, 0.19, 0.06, hy, hp, bright, flash);
         return true;
     }
 
@@ -1197,18 +1397,21 @@ public final class MobRenderer {
         float[][] headR = vanillaUV(skin, 0, 0, 6, 6, 8);
         float[][] bodyR = vanillaUV(skin, 28, 8, 8, 16, 6);
         float[][] legR = vanillaUV(skin, 0, 16, 4, 12, 4);
+        float b = breath(m);
+        float hy = headYawOf(m), hp = headPitchOf(m);
         drawQuadLegs(pv, skin, legR, x, y, z, yaw, swing, amt,
                 0.75, 0.30, -0.28, 0.18, 0.25, 0.75, bright, flash);
         drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
-                0, 0.94, 0.02, 0.5, 0.44, 1.0, bright, flash);
-        drawSheetBox(pv, skin, headR, x, y, z, yaw,
-                0, 1.16, -0.62, 0.375, 0.375, 0.5, bright, flash);
+                0, breathOy(0.94, 0.44, b), 0.02, 0.5, 0.44 * b, 1.0, bright, flash);
+        // head + wool cap share the neck pivot (0, 1.08, -0.50)
+        drawSheetHead(pv, skin, headR, x, y, z, yaw,
+                0, 1.08, -0.50, 0, 0.08, -0.12, 0.375, 0.375, 0.5, hy, hp, bright, flash);
         if (wool != null) {
             // grown wool coat + wool cap (the vanilla fur layer)
             drawSheetBox(pv, wool, vanillaUV(wool, 28, 8, 8, 16, 6),
-                    x, y, z, yaw, 0, 0.93, 0.02, 0.62, 0.56, 1.12, bright, flash);
-            drawSheetBox(pv, wool, vanillaUV(wool, 0, 0, 6, 6, 8),
-                    x, y, z, yaw, 0, 1.17, -0.62, 0.5, 0.5, 0.62, bright, flash);
+                    x, y, z, yaw, 0, breathOy(0.93, 0.56, b), 0.02, 0.62, 0.56 * b, 1.12, bright, flash);
+            drawSheetHead(pv, wool, vanillaUV(wool, 0, 0, 6, 6, 8),
+                    x, y, z, yaw, 0, 1.08, -0.50, 0, 0.09, -0.12, 0.5, 0.5, 0.62, hy, hp, bright, flash);
         }
         return true;
     }
@@ -1224,12 +1427,15 @@ public final class MobRenderer {
         float[][] headR = vanillaUV(skin, 0, 0, 8, 8, 6);
         float[][] bodyR = vanillaUV(skin, 18, 4, 12, 18, 10);
         float[][] legR = vanillaUV(skin, 0, 16, 4, 12, 4);
+        float b = breath(m);
+        float hy = headYawOf(m), hp = headPitchOf(m);
         drawQuadLegs(pv, skin, legR, x, y, z, yaw, swing, amt,
                 0.75, 0.35, -0.32, 0.22, 0.25, 0.75, bright, flash);
         drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
-                0, 1.08, 0.02, 0.75, 0.62, 1.125, bright, flash);
-        drawSheetBox(pv, skin, headR, x, y, z, yaw,
-                0, 1.26, -0.78, 0.5, 0.5, 0.375, bright, flash);
+                0, breathOy(1.08, 0.62, b), 0.02, 0.75, 0.62 * b, 1.125, bright, flash);
+        // head rides the neck pivot (0, 1.15, -0.62)
+        drawSheetHead(pv, skin, headR, x, y, z, yaw,
+                0, 1.15, -0.62, 0, 0.11, -0.16, 0.5, 0.5, 0.375, hy, hp, bright, flash);
         return true;
     }
 
@@ -1245,6 +1451,8 @@ public final class MobRenderer {
         float[][] bodyR = vanillaUV(skin, 0, 9, 6, 8, 6);
         float[][] wingR = vanillaUV(skin, 0, 16, 1, 5, 6);
         float[][] beakR = vanillaUV(skin, 14, 0, 4, 2, 2);
+        float b = breath(m);
+        float hy = headYawOf(m), hp = headPitchOf(m);
         float sw = legSwing(swing, amt, 0.6f);
         // thin legs
         drawSheetBox(pv, skin, vanillaUV(skin, 0, 23, 3, 5, 3), x, y, z, yaw,
@@ -1252,16 +1460,20 @@ public final class MobRenderer {
         drawSheetBox(pv, skin, vanillaUV(skin, 0, 23, 3, 5, 3), x, y, z, yaw,
                 0.07, 0.3125, 0.02, 0.19, 0.3125, 0.19, -sw, bright, flash);
         drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
-                0, 0.50, 0.02, 0.375, 0.375, 0.5, bright, flash);
-        // wings as flat side slabs
+                0, breathOy(0.50, 0.375, b), 0.02, 0.375, 0.375 * b, 0.5, bright, flash);
+        // wings as flat side slabs; they flutter while falling (vanilla
+        // chickens flap when airborne)
+        boolean falling = m != null && !m.onGround && m.vy < -1.5;
+        float flap = falling ? (float) Math.sin((float) m.age * 28.0) * 0.8f : 0f;
         drawSheetBox(pv, skin, wingR, x, y, z, yaw,
-                -0.22, 0.50, 0.02, 0.07, 0.31, 0.375, bright, flash);
+                -0.22, 0.655, 0.02, 0.07, 0.31, 0.375, flap, bright, flash);
         drawSheetBox(pv, skin, wingR, x, y, z, yaw,
-                0.22, 0.50, 0.02, 0.07, 0.31, 0.375, bright, flash);
-        drawSheetBox(pv, skin, headR, x, y, z, yaw,
-                0, 0.79, -0.30, 0.25, 0.375, 0.19, bright, flash);
-        drawSheetBox(pv, skin, beakR, x, y, z, yaw,
-                0, 0.80, -0.46, 0.25, 0.125, 0.125, bright, flash);
+                0.22, 0.655, 0.02, 0.07, 0.31, 0.375, -flap, bright, flash);
+        // head + beak share the neck pivot (0, 0.68, -0.20)
+        drawSheetHead(pv, skin, headR, x, y, z, yaw,
+                0, 0.68, -0.20, 0, 0.11, -0.10, 0.25, 0.375, 0.19, hy, hp, bright, flash);
+        drawSheetHead(pv, skin, beakR, x, y, z, yaw,
+                0, 0.68, -0.20, 0, 0.12, -0.26, 0.25, 0.125, 0.125, hy, hp, bright, flash);
         return true;
     }
 
@@ -1280,15 +1492,21 @@ public final class MobRenderer {
         float[][] bodyR = vanillaUV(skin, 18, 14, 10, 16, 8);
         float[][] legR = vanillaUV(skin, 0, 14, 4, 6, 4);
         float[][] tailR = vanillaUV(skin, 9, 18, 2, 2, 12);
+        float b = breath(m);
+        float hy = headYawOf(m), hp = headPitchOf(m);
         drawQuadLegs(pv, skin, legR, x, y, z, yaw, swing, amt,
                 0.42, 0.26, -0.22, 0.16, 0.22, 0.42, bright, flash);
         drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
-                0, 0.58, 0.06, 0.5, 0.4, 0.85, bright, flash);
-        drawSheetBox(pv, skin, headR, x, y, z, yaw,
-                0, 0.72, -0.52, 0.5, 0.45, 0.4, bright, flash);
-        // tail angled up from the rear
+                0, breathOy(0.58, 0.4, b), 0.06, 0.5, 0.4 * b, 0.85, bright, flash);
+        // head rides the neck pivot (0, 0.62, -0.35)
+        drawSheetHead(pv, skin, headR, x, y, z, yaw,
+                0, 0.62, -0.35, 0, 0.10, -0.17, 0.5, 0.45, 0.4, hy, hp, bright, flash);
+        // tail angled up from the rear; tamed wolves wag fast and wide,
+        // wild ones just sway slowly
+        float wag = (float) Math.sin((m == null ? 0f : m.age)
+                * (tamed ? 5.0f : 1.3f)) * (tamed ? 0.35f : 0.1f);
         drawSheetBox(pv, skin, tailR, x, y, z, yaw,
-                0, 0.62, 0.52, 0.13, 0.4, 0.13, -1.3f, bright, flash);
+                0, 0.62, 0.52, 0.13, 0.4, 0.13, -1.3f + wag, bright, flash);
         if (tamed) {
             Sheet col = sheet("/assets/mc26/entity/wolf/wolf_collar.png");
             if (col == null) col = sheet("/assets/mc26/entity/cat/cat_collar.png");
@@ -1308,7 +1526,7 @@ public final class MobRenderer {
         String rel = varSheet("zombie", "zombie", baby);
         Sheet skin = loadSheet(rel == null ? "zombie/zombie.png" : rel);
         if (skin == null) return false;
-        return drawHumanoid(pv, skin, x, y, z, yaw, bright, flash, swing, amt,
+        return drawHumanoid(pv, m, skin, x, y, z, yaw, bright, flash, swing, amt,
                 true, false);
     }
 
@@ -1319,15 +1537,15 @@ public final class MobRenderer {
         String rel = varSheet("skeleton", "skeleton", false);
         Sheet skin = loadSheet(rel == null ? "skeleton/skeleton.png" : rel);
         if (skin == null) return false;
-        return drawHumanoid(pv, skin, x, y, z, yaw, bright, flash, swing, amt,
+        return drawHumanoid(pv, m, skin, x, y, z, yaw, bright, flash, swing, amt,
                 true, true);
     }
 
     /** Shared humanoid layout: head/body/legs + forward arms
      *  (zombie pose); thin=true squeezes limbs to skeleton width. */
-    private boolean drawHumanoid(Matrix4f pv, Sheet skin, double x, double y,
-                                 double z, float yaw, float bright, float flash,
-                                 float swing, float amt,
+    private boolean drawHumanoid(Matrix4f pv, Mob m, Sheet skin, double x,
+                                 double y, double z, float yaw, float bright,
+                                 float flash, float swing, float amt,
                                  boolean armsForward, boolean thin) {
         float[][] headR = vanillaUV(skin, 0, 0, 8, 8, 8);
         float[][] bodyR = vanillaUV(skin, 16, 16, 8, 12, 4);
@@ -1335,6 +1553,8 @@ public final class MobRenderer {
         float[][] legR = vanillaUV(skin, 0, 16, 4, 12, 4);
         float w = thin ? 0.13f : 0.25f;
         float sw = legSwing(swing, amt, 0.75f);
+        float b = breath(m);
+        float hy = headYawOf(m), hp = headPitchOf(m);
         // legs (thin: skeleton legs use the arm strip of the sheet)
         float[][] legL = thin ? vanillaUV(skin, 40, 16, 4, 12, 4) : legR;
         drawSheetBox(pv, skin, legL, x, y, z, yaw,
@@ -1342,17 +1562,20 @@ public final class MobRenderer {
         drawSheetBox(pv, skin, legL, x, y, z, yaw,
                 0.13, 0.75, 0, w, 0.75, w, -sw, bright, flash);
         drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
-                0, 1.075, 0, 0.5, 0.75, 0.25, bright, flash);
-        // arms: zombie pose = rotated 90 deg so they point forward (-Z)
-        float armRot = armsForward
-                ? (float) (Math.PI / 2 + Math.sin(swing) * 0.08 * amt)
-                : sw;
+                0, breathOy(1.075, 0.75, b), 0, 0.5, 0.75 * b, 0.25, bright, flash);
+        // arms: zombie pose = rotated 90 deg so they point forward (-Z);
+        // polish: the two arms bob in OPPOSITE phase (counter-swing) and a
+        // plain humanoid arm mirrors its own side's leg
+        float armBob = (float) Math.sin(swing) * 0.08f * amt;
+        float armRotL = armsForward ? (float) Math.PI / 2 + armBob : -sw;
+        float armRotR = armsForward ? (float) Math.PI / 2 - armBob : sw;
         drawSheetBox(pv, skin, armR, x, y, z, yaw,
-                -0.34, 1.38, 0, w, 0.75, w, armRot, bright, flash);
+                -0.34, 1.38, 0, w, 0.75, w, armRotL, bright, flash);
         drawSheetBox(pv, skin, armR, x, y, z, yaw,
-                0.34, 1.38, 0, w, 0.75, w, armRot, bright, flash);
-        drawSheetBox(pv, skin, headR, x, y, z, yaw,
-                0, 1.70, 0, 0.5, 0.5, 0.5, bright, flash);
+                0.34, 1.38, 0, w, 0.75, w, armRotR, bright, flash);
+        // head rides the neck pivot (0, 1.48, 0)
+        drawSheetHead(pv, skin, headR, x, y, z, yaw,
+                0, 1.48, 0, 0, 0.22, 0, 0.5, 0.5, 0.5, hy, hp, bright, flash);
         return true;
     }
 
@@ -1366,6 +1589,8 @@ public final class MobRenderer {
         float[][] bodyR = vanillaUV(skin, 16, 16, 8, 12, 4);
         float[][] legR = vanillaUV(skin, 0, 16, 4, 6, 4);
         float sw = legSwing(swing, amt, 0.55f);
+        float b = breath(m);
+        float hy = headYawOf(m), hp = headPitchOf(m);
         // four stub legs (diagonal pairs swing opposite)
         drawSheetBox(pv, skin, legR, x, y, z, yaw, -0.15, 0.375, 0.13,
                 0.25, 0.375, 0.25, sw, bright, flash);
@@ -1375,10 +1600,12 @@ public final class MobRenderer {
                 0.25, 0.375, 0.25, -sw, bright, flash);
         drawSheetBox(pv, skin, legR, x, y, z, yaw, 0.15, 0.375, -0.13,
                 0.25, 0.375, 0.25, sw, bright, flash);
+        // proportion fix (26.x): the old build floated the body 0.3 above the
+        // leg tops; vanilla stacks legs 0.375 + body 0.75 + head 0.5, feet at 0
         drawSheetBox(pv, skin, bodyR, x, y, z, yaw,
-                0, 1.05, 0, 0.5, 0.75, 0.25, bright, flash);
-        drawSheetBox(pv, skin, headR, x, y, z, yaw,
-                0, 1.68, 0, 0.5, 0.5, 0.5, bright, flash);
+                0, breathOy(0.75, 0.75, b), 0, 0.5, 0.75 * b, 0.25, bright, flash);
+        drawSheetHead(pv, skin, headR, x, y, z, yaw,
+                0, 1.13, 0, 0, 0.245, 0, 0.5, 0.5, 0.5, hy, hp, bright, flash);
         return true;
     }
 
@@ -1392,17 +1619,23 @@ public final class MobRenderer {
         float[][] thoraxR = vanillaUV(skin, 0, 0, 6, 6, 6);
         float[][] abdomenR = vanillaUV(skin, 0, 12, 10, 8, 12);
         float[][] legR = vanillaUV(skin, 18, 3, 15, 4, 4);
+        float b = breath(m);
+        float hy = headYawOf(m), hp = headPitchOf(m);
         drawSheetBox(pv, skin, abdomenR, x, y, z, yaw,
-                0, 0.45, 0.55, 0.625, 0.5, 0.75, bright, flash);
+                0, breathOy(0.45, 0.5, b), 0.55, 0.625, 0.5 * b, 0.75, bright, flash);
         drawSheetBox(pv, skin, thoraxR, x, y, z, yaw,
                 0, 0.45, -0.05, 0.375, 0.375, 0.375, bright, flash);
-        drawSheetBox(pv, skin, headR, x, y, z, yaw,
-                0, 0.45, -0.50, 0.5, 0.5, 0.4, bright, flash);
-        // eight legs: angled outward slabs alternating stride
-        float sw = legSwing(swing, amt, 0.5f);
+        // head rides the neck pivot (0, 0.45, -0.28)
+        drawSheetHead(pv, skin, headR, x, y, z, yaw,
+                0, 0.45, -0.28, 0, 0, -0.22, 0.5, 0.5, 0.4, hy, hp, bright, flash);
+        // eight legs: a traveling ripple runs front-to-back along each side
+        // (per-pair phase offset) + a faint idle twitch so parked spiders
+        // never look frozen
+        float idleAge = m == null ? 0f : (float) m.age;
         for (int i = 0; i < 4; i++) {
             float zoff = -0.34f + i * 0.24f;
-            float a = (i % 2 == 0) ? sw : -sw;
+            float a = legSwing(swing - i * 0.8f, amt, 0.5f)
+                    + (float) Math.sin(idleAge * 2.4f + i * 1.9f) * 0.04f;
             float rot = 1.15f + a;
             drawSheetBox(pv, skin, legR, x, y, z, yaw,
                     -0.42, 0.50, zoff, 0.7, 0.09, 0.09, rot, bright, flash);
@@ -1429,22 +1662,28 @@ public final class MobRenderer {
         float[][] handsR = vanillaUV(skin, 40, 38, 8, 4, 4);
         float[][] legR = vanillaUV(skin, 0, 22, 4, 12, 4);
         float sw = legSwing(swing, amt, 0.7f);
+        float b = breath(m);
+        float hy = headYawOf(m), hp = headPitchOf(m);
+        // proportion fix (26.x): vanilla renders illagers at a 0.9375 scale -
+        // legs 0.70, torso 0.70, head 0.59 (the old build was ~6% oversized
+        // and did not match the pillager beside it)
         drawSheetBox(pv, skin, legR, x, y, z, yaw,
-                -0.13, 0.75, 0, 0.25, 0.75, 0.25, sw, bright, flash);
+                -0.12, 0.70, 0, 0.23, 0.70, 0.23, sw, bright, flash);
         drawSheetBox(pv, skin, legR, x, y, z, yaw,
-                0.13, 0.75, 0, 0.25, 0.75, 0.25, -sw, bright, flash);
+                0.12, 0.70, 0, 0.23, 0.70, 0.23, -sw, bright, flash);
         drawSheetBox(pv, skin, torsoR, x, y, z, yaw,
-                0, 1.31, 0, 0.5, 0.75, 0.375, bright, flash);
+                0, breathOy(1.05, 0.70, b), 0, 0.47, 0.70 * b, 0.35, bright, flash);
         // long robe over the torso down to the shins
         drawSheetBox(pv, skin, robeR, x, y, z, yaw,
-                0, 1.16, 0.02, 0.52, 1.25, 0.4, bright, flash);
+                0, breathOy(1.06, 1.17, b), 0.02, 0.49, 1.17 * b, 0.37, bright, flash);
         // crossed arms bar in front (the vanilla folded arms)
         drawSheetBox(pv, skin, handsR, x, y, z, yaw,
-                0, 1.42, -0.24, 0.52, 0.2, 0.26, bright, flash);
-        drawSheetBox(pv, skin, headR, x, y, z, yaw,
-                0, 1.78, 0, 0.5, 0.625, 0.5, bright, flash);
-        drawSheetBox(pv, skin, noseR, x, y, z, yaw,
-                0, 1.66, -0.29, 0.125, 0.25, 0.125, bright, flash);
+                0, 1.28, -0.26, 0.47, 0.23, 0.23, bright, flash);
+        // head + nose share the neck pivot (0, 1.40, 0)
+        drawSheetHead(pv, skin, headR, x, y, z, yaw,
+                0, 1.40, 0, 0, 0.30, 0, 0.47, 0.59, 0.47, hy, hp, bright, flash);
+        drawSheetHead(pv, skin, noseR, x, y, z, yaw,
+                0, 1.40, 0, 0, 0.20, -0.28, 0.12, 0.23, 0.12, hy, hp, bright, flash);
         return true;
     }
 
@@ -1576,6 +1815,53 @@ public final class MobRenderer {
                 0.14, 0.14, 0.14, bright, 0);
     }
 
+    // ---- 26.x QA probe scene --------------------------------------------------
+
+    /** Probe mobs built once and repositioned every frame (never ticked). */
+    private static Mob[] probeMobs = null;
+
+    /**
+     * QA-only scene (MOB_PROBE=1): poses the mobs the frozen "mobs" lineup
+     * cannot show - villager, pillager, dolphin, axolotl and the three-
+     * headed wither - in a small ring around the camera so screenshots can
+     * verify their sheet models, proportions and head pivots (pair it with
+     * MOB_HEAD_POSE for a fixed head pose). Purely cosmetic: the mobs are
+     * never ticked, added to Game, or saved; without the env var this
+     * draws nothing.
+     */
+    private void drawProbeScene() {
+        if (!frameValid || !"1".equals(System.getenv("MOB_PROBE"))) return;
+        if (probeMobs == null) {
+            Mob villager = new Mob(Mob.Type.VILLAGER, 990001, 0, 0, 0);
+            Mob pillager = new Mob(Mob.Type.PILLAGER, 990002, 0, 0, 0);
+            Mob dolphin = new Mob(Mob.Type.DOLPHIN, 990003, 0, 0, 0);
+            Mob axolotl = new Mob(Mob.Type.AXOLOTL, 990004, 0, 0, 0);
+            Mob wither = new Mob(Mob.Type.WITHER, 990005, 0, 0, 0);
+            wither.qaEndSpawnRamp();       // probe shows the bare-bones boss
+            probeMobs = new Mob[] {villager, pillager, dolphin, axolotl, wither};
+        }
+        // five spokes around the camera, each mob facing the camera pose
+        double[] angDeg = {0, 72, 144, 216, 288};
+        double[] radius = {2.6, 2.6, 2.6, 2.6, 3.6};
+        double ground = frameCamY - 1.62;          // approx ground under camera
+        for (int i = 0; i < probeMobs.length; i++) {
+            Mob m = probeMobs[i];
+            double a = Math.toRadians(angDeg[i]);
+            double mx = frameCamX + Math.sin(a) * radius[i];
+            double mz = frameCamZ + Math.cos(a) * radius[i];
+            m.x = mx;
+            m.y = m.type == Mob.Type.WITHER ? ground + 1.4 : ground;
+            m.z = mz;
+            m.yaw = (float) Math.atan2(-(frameCamX - mx), -(frameCamZ - mz));
+            m.age += 0.016;                        // keeps the breathing alive
+            if (m.type == Mob.Type.VILLAGER) {
+                drawVillager(framePv, m, mx, m.y, mz, m.yaw, 0.95f, 0, 0, 0);
+            } else {
+                drawR3Mob(framePv, m, mx, m.y, mz, m.yaw, 0.95f, 0, 0, 0);
+            }
+        }
+    }
+
     public void dispose() {
         for (Mesh m : boxes.values()) {
             GL30.glDeleteVertexArrays(m.vao);
@@ -1592,10 +1878,29 @@ public final class MobRenderer {
 
     // ---- mesh building ----------------------------------------------------------
 
+    /**
+     * Cache key for one six-tile box. The old packed-byte key masked every
+     * tile with & 0xFF, which aliased the variant mob tiles 256..362 (husk /
+     * drowned / stray / mooshroom...) onto base tiles 0..106 - the same
+     * byte-fold family as the held-item X bug. Tiles are 12 bits (atlas has
+     * 4096 slots), so six of them need a proper exact key: a small
+     * value-equal record instead of a packed long.
+     */
+    private static final class BoxKey {
+        final int[] tiles;
+        final int hash;
+        BoxKey(int[] t) {
+            tiles = new int[] {t[0], t[1], t[2], t[3], t[4], t[5]};
+            hash = java.util.Arrays.hashCode(tiles);
+        }
+        @Override public int hashCode() { return hash; }
+        @Override public boolean equals(Object o) {
+            return o instanceof BoxKey k && java.util.Arrays.equals(tiles, k.tiles);
+        }
+    }
+
     private Mesh meshFor(int[] tiles) {
-        long key = 0;
-        for (int i = 0; i < 6; i++) key |= (long) ((tiles[i] & 0xFF)) << (i * 8);
-        return boxes.computeIfAbsent(key, k -> buildBoxMesh(tiles));
+        return boxes.computeIfAbsent(new BoxKey(tiles), k -> buildBoxMesh(k.tiles));
     }
 
     private static Mesh upload(float[] verts) {

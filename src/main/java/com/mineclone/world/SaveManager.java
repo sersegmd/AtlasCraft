@@ -55,10 +55,13 @@ public final class SaveManager {
      *  v3 = 356-block world, 14-biome climate generator, level-based fluids.
      *  F3: bumped 5 -> 6 (patchAt hash-channel fix; v5 worlds generated
      *  mycelium ground with no trees, so their terrain differs from v6). */
-    /** Terrain generator version; bumped to 7 for the E6 cave/sea-level rework
-     *  (winding entrances, region-free tunnels, uniform water level). Older
-     *  saves still load, with an "old save" warning on unexplored borders. */
-    public static final int GENERATOR_VERSION = 7;
+    /** Terrain generator version; bumped to 9 for the worldgen spec overhaul
+     *  (climate erosion/weirdness, 3D density shaping with overhangs,
+     *  aquifers, documented ORES table, frozen-ocean ice sheet) and the v9
+     *  pipeline-order fix (ores carved right after the true-top pass,
+     *  spec §10) + jungle canopy chunk-border margin (spec §8).
+     *  Must match WorldGen.GENERATOR_VERSION - old saves regenerate. */
+    public static final int GENERATOR_VERSION = 9;
 
     private static final int MAGIC   = 0x4D43574C; // "MCWL" (legacy file format)
     private static final int LEGACY_VERSION = 2;

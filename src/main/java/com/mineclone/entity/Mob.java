@@ -136,6 +136,28 @@ public final class Mob extends Entity {
     /** True on the simulation tick the mob just entered water. */
     public boolean justSplashed = false;
 
+    // ---- Head look (26.x polish) ----------------------------------------------
+    //  Every mob with a distinct head turns it toward what it is doing: the
+    //  chase target while hunting, otherwise the nearest player, otherwise a
+    //  slow idle wander. Zero-initialized so old saves load unchanged; the
+    //  fields are volatile because the sim tick writes them and the render
+    //  thread reads them (MobRenderer.pivot heads off these each frame).
+    /** Body-relative head yaw (radians; + = turn toward the +yaw flank). */
+    public volatile float headYaw = 0;
+    /** Head pitch (radians; + = look UP). */
+    public volatile float headPitch = 0;
+    /** Previous tick's pose, mirroring the prevLimbSwing interpolation pair. */
+    public volatile float prevHeadYaw = 0;
+    public volatile float prevHeadPitch = 0;
+    /** Head-look clamps (vanilla-like: ±75° yaw, ±45° pitch). */
+    public static final float HEAD_YAW_CLAMP = (float) Math.toRadians(75);
+    public static final float HEAD_PITCH_CLAMP = (float) Math.toRadians(45);
+    /** Idle mobs stare at a player within this range (blocks). */
+    public static final double HEAD_LOOK_RANGE = 10.0;
+
+    /** QA hook (probe scenes): clears the wither's spawn-ramp invulnerability. */
+    public void qaEndSpawnRamp() { witherRamp = 0; }
+
     // ---- Death animation -----------------------------------------------------
     /** Set when hp reaches 0: the mob falls over for DEATH_SECONDS first. */
     public boolean dying = false;
@@ -418,6 +440,8 @@ public final class Mob extends Entity {
             if (playDeadTimer <= 0) playingDead = false;
         }
         checkLightningCharge();   // 26.2: bolts charge creepers standing in the strike cell
+        updateHeadLook(dt);       // 26.x polish: heads keep living even while falling /
+                                  // ridden (the method relaxes the pose in those cases)
 
         // ---- death animation: fall over, no AI, then hand over to the purge ----
         if (dying) {
@@ -1047,6 +1071,90 @@ public final class Mob extends Entity {
         } else {
             lavaTimer = 0.5;
         }
+    }
+
+    // ---- Head look AI ----------------------------------------------------------
+
+    /**
+     * 26.x polish: computes this tick's head-look pose. Priority: the mob's
+     * prey (a wolf's anger target) > the chase target (what Game's AI manager
+     * assigned: hostiles hunt the nearest player, local or remote, and tamed
+     * wolves follow their owner) > the nearest player within
+     * {@link #HEAD_LOOK_RANGE} (the local player focus Game publishes through
+     * MobSpawns every frame - the same lookup the AI manager and spawn
+     * positions use) > a slow per-mob sine idle wander. The applied pose is
+     * exponentially smoothed with (1 - e^(-6 dt)) so heads glide, and while
+     * dying or being ridden the head relaxes back to straight.
+     */
+    private void updateHeadLook(double dt) {
+        prevHeadYaw = headYaw;
+        prevHeadPitch = headPitch;
+        float wantYaw = 0, wantPitch = 0;
+        if (!dying && !riddenByPlayer) {
+            double tx = 0, ty = 0, tz = 0;
+            boolean look = false;
+            Mob prey = type == Type.WOLF ? angerTarget : null;
+            if (prey != null && !prey.dead && !prey.dying) {
+                tx = prey.x;
+                ty = prey.y + prey.height * 0.6;
+                tz = prey.z;
+                look = true;
+            } else {
+                Target chase = chaseTarget;
+                if (chase != null) {
+                    // chase targets are feet positions (players / mobs)
+                    tx = chase.getX();
+                    ty = chase.getY() + 1.4;   // approx eye height
+                    tz = chase.getZ();
+                    look = true;
+                } else {
+                    double px = MobSpawns.focusX;
+                    double py = MobSpawns.focusY + 1.55;   // approx player eye
+                    double pz = MobSpawns.focusZ;
+                    double dx = px - x, dy = py - eyeY(), dz = pz - z;
+                    if (dx * dx + dy * dy + dz * dz
+                            < HEAD_LOOK_RANGE * HEAD_LOOK_RANGE) {
+                        tx = px; ty = py; tz = pz;
+                        look = true;
+                    }
+                }
+            }
+            if (look) {
+                double dx = tx - x, dz = tz - z;
+                // body-relative yaw, wrapped to [-pi, pi], clamped to ±75 deg
+                wantYaw = wrapAngle((float) Math.atan2(-dx, -dz) - yaw);
+                wantYaw = Math.max(-HEAD_YAW_CLAMP,
+                        Math.min(HEAD_YAW_CLAMP, wantYaw));
+                // pitch: + up, clamped to ±45 deg; the 0.35 floor on the
+                // planar distance keeps the angle sane when something stands
+                // right on top of the mob
+                double flat = Math.max(0.35, Math.sqrt(dx * dx + dz * dz));
+                wantPitch = (float) Math.atan2(ty - eyeY(), flat);
+                wantPitch = Math.max(-HEAD_PITCH_CLAMP,
+                        Math.min(HEAD_PITCH_CLAMP, wantPitch));
+            } else {
+                // idle wander: ~0.15 rad yaw / ~0.05 rad pitch, 3-5 s periods,
+                // phase offset per mob from its net id hash
+                float ph = (float) (Math.floorMod(netId, 977L) / 977.0 * Math.PI * 2);
+                wantYaw = (float) Math.sin((float) age * 1.55f + ph) * 0.15f;
+                wantPitch = (float) Math.sin((float) age * 1.3f + ph * 1.7f) * 0.05f;
+            }
+        }
+        float f = (float) (1 - Math.exp(-6 * dt));
+        headYaw += (wantYaw - headYaw) * f;
+        headPitch += (wantPitch - headPitch) * f;
+    }
+
+    /** Eye height used for head-look aiming (a little below the AABB top). */
+    private float eyeY() {
+        return (float) (y + Math.max(0.3, height * 0.85));
+    }
+
+    /** Wraps an angle to [-pi, pi]. */
+    private static float wrapAngle(float a) {
+        while (a > (float) Math.PI) a -= (float) Math.PI * 2;
+        while (a < -(float) Math.PI) a += (float) Math.PI * 2;
+        return a;
     }
 
     private double lavaTimer = 0.5;
